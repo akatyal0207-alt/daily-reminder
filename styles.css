@@ -379,3 +379,18 @@ textarea { min-height: 140px; resize: vertical; }
 #sheet-toast:empty { display: none; }
 #sheet-toast .toast { position: static; }
 button[disabled], button[aria-busy="true"] { opacity: 0.6; cursor: progress; }
+
+/* Mic mode toggle, listening state, Convert */
+.mic-row { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.mic-mode { display: inline-flex; border: 2px solid var(--green); border-radius: 999px; overflow: hidden; }
+.mic-mode button { min-height: 44px; padding: 6px 16px; border: 0; background: var(--card); color: var(--green); font-weight: 700; font-size: 1rem; }
+.mic-mode button[aria-checked="true"] { background: var(--green); color: #fff; }
+.mic-state, .live-transcript { text-align: center; margin: 6px 0; font-weight: 600; }
+.live-transcript:empty, .mic-state:empty { display: none; }
+.box-actions { display: flex; gap: 10px; margin-top: 12px; }
+.box-actions .btn { flex: 1; margin-top: 0 !important; }
+.mic-tip { margin-top: 10px; }
+
+/* WhatsApp share on each task */
+.share-wa { display: inline-flex; align-items: center; justify-content: center; min-width: 52px; min-height: 52px; border-radius: 14px; color: #128C7E; align-self: center; }
+.share-wa:focus-visible { outline: 3px solid var(--green); }

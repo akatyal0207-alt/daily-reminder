@@ -1,11 +1,11 @@
 // Serves the page offline and shows a lock-screen reminder when Apps Script
 // sends a payload-less Web Push. The words are fetched after the ping.
 
-const CACHE = "daily-reminder-pages-v3";
+const CACHE = "daily-reminder-pages-v4";
 const PRECACHE = [
   "./", "index.html", "styles.css", "app.js", "config.js", "manifest.webmanifest",
   "icon-192.png", "icon-512.png", "icon-maskable-512.png",
-  "lib/format.js", "lib/i18n.js", "lib/notify.js", "lib/parse.js", "lib/schedule.js",
+  "lib/format.js", "lib/hinglish.js", "lib/i18n.js", "lib/notify.js", "lib/parse.js", "lib/schedule.js",
   "lib/text.js", "lib/time.js", "lib/voice.js", "lib/whatsapp.js",
 ];
 

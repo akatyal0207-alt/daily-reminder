@@ -6,6 +6,7 @@ import { ANDROID_STEPS, IPHONE_STEPS, speechCode, t } from "./lib/i18n.js";
 import { parseTaskInput } from "./lib/parse.js";
 import { TIME_ZONE, localDayOffset } from "./lib/time.js";
 import { interpretVoice } from "./lib/voice.js";
+import { hasDevanagari, romanizeHinglish } from "./lib/hinglish.js";
 import { splitWhatsApp } from "./lib/whatsapp.js";
 
 const state = {
@@ -31,7 +32,14 @@ const params = new URLSearchParams(location.search);
 if (params.get("answer") === "1") state.view = "answer";
 if (params.get("task")) state.contextTaskId = params.get("task");
 
+// The screen never shows Hindi script. If the saved language is Hindi, the app
+// uses the Hinglish (Latin letters) words instead.
 function lang() {
+  const l = state.user.language || "en";
+  return l === "hi" ? "hinglish" : l;
+}
+
+function storedLang() {
   return state.user.language || "en";
 }
 
@@ -45,6 +53,7 @@ function say(text) {
   const box = sheet.querySelector("#voice-reply");
   if (box) box.textContent = text || "";
   if (!text || !window.speechSynthesis) return;
+  text = romanizeHinglish(text);
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.lang = speechCode(lang());
   utterance.rate = 0.95;
@@ -65,6 +74,7 @@ function toastHost() {
 }
 
 function toast(message, undoId) {
+  message = romanizeHinglish(message);
   const host = toastHost();
   if (host !== toastBox) toastBox.innerHTML = "";
   host.innerHTML = `<div class="toast"><span>${esc(message)}</span>${
@@ -89,12 +99,11 @@ function markBusy(button, label) {
 }
 
 function busyWord() {
-  return lang() === "hi" ? "सेव हो रहा है…" : lang() === "hinglish" ? "Save ho raha hai…" : "Saving…";
+  return lang() === "hinglish" ? "Save ho raha hai…" : "Saving…";
 }
 
 function connectFirstWord() {
-  return lang() === "hi" ? "पहले ऐप को अपनी Google Sheet से जोड़ें (Connect)।"
-    : lang() === "hinglish" ? "Pehle app ko apni Google Sheet se connect karo."
+  return lang() === "hinglish" ? "Pehle app ko apni Google Sheet se connect karo."
     : "First connect the app to your Google Sheet. Use the Connect screen.";
 }
 
@@ -186,13 +195,13 @@ async function api(path, { method = "GET", body } = {}) {
   if (path === "/api/session") return call("get");
   if (path === "/api/tasks" && method === "GET") return call("get");
   if (path === "/api/tasks" && method === "POST") {
-    const parsed = parseTaskInput(payload.text || "", { now: new Date(), timeZone: TIME_ZONE });
+    const parsed = parseTaskInput(cleanForSave(payload.text || ""), { now: new Date(), timeZone: TIME_ZONE });
     const data = await call("add", { title: parsed.title, reminders: parsed.reminders, source: payload.source || "type", text: payload.text });
     if (data.task) data.task = decorate(data.task);
     return data;
   }
   if (path === "/api/preview") {
-    const split = splitWhatsApp(payload.text || "");
+    const split = splitWhatsApp(romanizeHinglish(payload.text || ""));
     const items = split.items.slice(0, 100).map((item) => {
       const parsed = parseTaskInput(item.text, { now: new Date(), timeZone: TIME_ZONE });
       const title = parsed.title || item.text;
@@ -202,7 +211,7 @@ async function api(path, { method = "GET", body } = {}) {
   }
   if (path === "/api/tasks/bulk") {
     const items = (payload.lines || []).map((line) => {
-      const parsed = parseTaskInput(String(line || ""), { now: new Date(), timeZone: TIME_ZONE });
+      const parsed = parseTaskInput(cleanForSave(line), { now: new Date(), timeZone: TIME_ZONE });
       return { title: parsed.title || String(line || "").trim(), reminders: parsed.reminders };
     }).filter((item) => item.title);
     const data = await call("addMany", { items });
@@ -269,13 +278,18 @@ async function voiceLocally({ transcript, contextTaskId }) {
 
 function applyUser(user) {
   state.user = normUser({ ...state.user, ...normUser(user) });
-  document.documentElement.lang = state.user.language === "en" ? "en" : "hi";
+  document.documentElement.lang = lang() === "hinglish" ? "hi-Latn" : "en";
   document.documentElement.dataset.text = state.user.textSize === "extra" ? "extra" : "large";
   document.title = t(lang(), "appName");
 }
 
 function whenOf(task) {
-  return task.whenLabel || formatPlan(task.reminders, lang(), new Date(), TIME_ZONE);
+  // Only reminders with a real time count. Never show null, undefined or Invalid Date.
+  const reminders = (task.reminders || []).filter((r) => r && (r.kind === "location" ? r.locationName : (r.dueAt && !Number.isNaN(new Date(r.dueAt).getTime()))));
+  if (!reminders.length) return "";
+  const label = formatPlan(reminders, lang(), new Date(), TIME_ZONE) || "";
+  if (/invalid date|null|undefined/i.test(label)) return "";
+  return romanizeHinglish(label);
 }
 
 function statusWord(task) {
@@ -289,11 +303,12 @@ function taskItems(list) {
     const label = task.status === "done" ? t(lang(), "undo") : t(lang(), "done");
     const due = (task.reminders || []).find((item) => item.dueAt)?.dueAt || "";
     return `<li class="task ${task.status}" data-task-id="${esc(task.id)}" data-due="${esc(due)}" data-status="${esc(task.status)}">
-      <button type="button" class="check" data-action="${action}" data-id="${esc(task.id)}" aria-label="${esc(label)}: ${esc(task.title)}">${esc(label)}</button>
+      <button type="button" class="check" data-action="${action}" data-id="${esc(task.id)}" aria-label="${esc(label)}: ${esc(romanizeHinglish(task.title))}">${esc(label)}</button>
       <button type="button" class="task-open" data-action="open" data-id="${esc(task.id)}">
-        <span class="task-title">${esc(task.title)}</span>
-        <span class="when">${esc(whenOf(task) || t(lang(), "noTime"))} · ${esc(statusWord(task))}</span>
+        <span class="task-title">${esc(romanizeHinglish(task.title))}</span>
+        <span class="when">${whenOf(task) ? esc(whenOf(task)) + " · " : ""}${esc(statusWord(task))}</span>
       </button>
+      ${shareLink(task)}
     </li>`;
   }).join("")}</ul>`;
 }
@@ -333,7 +348,7 @@ function renderHome() {
     </header>
     <div class="lang" role="radiogroup" aria-label="${esc(t(lang(), "language"))}">
       <button type="button" id="lang-en" data-lang="en" role="radio" aria-checked="${lang() === "en"}">English</button>
-      <button type="button" id="lang-hi" data-lang="hi" role="radio" aria-checked="${lang() === "hi"}">हिन्दी</button>
+      <button type="button" id="lang-hi" data-lang="hi" role="radio" aria-checked="${storedLang() === "hi"}">Hindi</button>
       <button type="button" id="lang-hinglish" data-lang="hinglish" role="radio" aria-checked="${lang() === "hinglish"}">Hinglish</button>
     </div>
     <div class="actions primary-actions">
@@ -344,7 +359,7 @@ function renderHome() {
     </div>
     ${notice ? `<section class="panel" id="home-notice">
       <p class="count">${esc(t(lang(), "answerLead"))}</p>
-      <h2>${esc(notice.body)}</h2>
+      <h2>${esc(romanizeHinglish(notice.body))}</h2>
       <button type="button" class="btn primary" data-action="done" data-id="${esc(notice.taskId || "")}">${esc(t(lang(), "done"))}</button>
       <button type="button" class="btn secondary" data-action="later" data-id="${esc(notice.taskId || "")}" data-notice="${esc(notice.id)}">${esc(t(lang(), "notYet"))}</button>
     </section>` : ""}
@@ -378,7 +393,7 @@ function renderSettings() {
       <h2>${esc(t(lang(), "language"))}</h2>
       <div class="lang" role="radiogroup" aria-label="${esc(t(lang(), "language"))}" style="margin:12px 0 0">
         <button type="button" id="lang-en" data-lang="en" role="radio" aria-checked="${lang() === "en"}">English</button>
-        <button type="button" id="lang-hi" data-lang="hi" role="radio" aria-checked="${lang() === "hi"}">हिन्दी</button>
+        <button type="button" id="lang-hi" data-lang="hi" role="radio" aria-checked="${storedLang() === "hi"}">Hindi</button>
         <button type="button" id="lang-hinglish" data-lang="hinglish" role="radio" aria-checked="${lang() === "hinglish"}">Hinglish</button>
       </div>
       <h2 style="margin-top:18px">${esc(t(lang(), "morning"))}</h2>
@@ -427,7 +442,7 @@ function renderAnswer() {
     <article class="lock-card" id="notification">
       <div class="lock-top"><span>${esc(t(lang(), "appName"))}</span><span>${esc(t(lang(), "answerLead"))}</span></div>
       <h2>${esc(t(lang(), "askDone"))}</h2>
-      <p class="task-huge" id="answer-title">${esc(title)}</p>
+      <p class="task-huge" id="answer-title">${esc(romanizeHinglish(title))}</p>
       <button type="button" class="btn primary" id="answer-done" data-action="done" data-id="${esc(task?.id || "")}">${esc(t(lang(), "done"))}</button>
       <button type="button" class="btn secondary" id="answer-later" data-action="later" data-id="${esc(task?.id || "")}">${esc(t(lang(), "notYet"))}</button>
       <button type="button" class="btn ghost" id="answer-speak">${esc(t(lang(), "sayInstead"))}</button>
@@ -472,6 +487,7 @@ function openSheet(html) {
 }
 
 function closeSheet() {
+  cancelListening();
   state.voiceReply = "";
   state.voiceOptions = [];
   if (sheet.open) sheet.close();
@@ -479,48 +495,121 @@ function closeSheet() {
 
 function voiceSheet(kind) {
   const hasSpeech = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
-  const ios = /iPhone|iPad|iPod/i.test(navigator.userAgent);
-  const help = !hasSpeech ? (ios ? t(lang(), "iphoneMic") : t(lang(), "noMic")) : (kind === "ask" ? t(lang(), "sayAsk") : t(lang(), "sayTask"));
+  const help = !hasSpeech ? unsupportedMicWord() : (kind === "ask" ? t(lang(), "sayAsk") : t(lang(), "sayTask"));
   openSheet(`<h2>${esc(kind === "ask" ? t(lang(), "ask") : t(lang(), "speak"))}</h2>
-    <p>${esc(help)}</p>
-    ${hasSpeech ? `<button type="button" class="mic" id="mic">${esc(t(lang(), "tapSpeak"))}</button><p id="live-transcript"></p>` : ""}
-    <label for="voice-fallback">${esc(t(lang(), "orType"))}</label>
-    <textarea id="voice-fallback"></textarea>
-    <button type="button" class="btn primary" id="voice-go" style="margin-top:12px">${esc(t(lang(), "go"))}</button>
+    <p id="voice-help">${esc(help)}</p>
+    ${hasSpeech ? `<div class="mic-row">
+      <button type="button" class="mic" id="mic">${esc(t(lang(), "tapSpeak"))}</button>
+      ${micModeToggle()}
+    </div>
+    <p id="mic-state" class="mic-state" role="status" aria-live="polite"></p>
+    <p id="live-transcript" class="live-transcript" aria-live="polite"></p>` : `<div class="mic-row">${micModeToggle()}</div>`}
+    <label for="voice-fallback">${esc(hasSpeech ? "What you said (you can edit it)" : t(lang(), "orType"))}</label>
+    <textarea id="voice-fallback" lang="en"></textarea>
+    <div class="box-actions">
+      <button type="button" class="btn secondary" id="voice-convert" data-convert="voice-fallback">Convert</button>
+      <button type="button" class="btn primary" id="voice-go">${esc(t(lang(), "go"))}</button>
+    </div>
+    <p class="note mic-tip">${esc(keyboardMicTip())}</p>
     <div id="voice-reply" class="reply" aria-live="assertive"></div>
     <div id="voice-options"></div>
     <button type="button" class="btn ghost" id="sheet-close" style="margin-top:12px">${esc(t(lang(), "close"))}</button>`);
   sheet.dataset.kind = kind;
 }
 
+function isIos() {
+  return /iPhone|iPad|iPod/i.test(navigator.userAgent)
+    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function isStandalone() {
+  return Boolean(navigator.standalone) || Boolean(window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+}
+
+function keyboardMicTip() {
+  return isIos()
+    ? "Tip: you can also tap the box and use the microphone key on the keyboard."
+    : "Tip: you can also tap the box and use the mic button on the keyboard.";
+}
+
+function unsupportedMicWord() {
+  if (isIos() && isStandalone()) {
+    return "The microphone is not available inside the home-screen app on this iPhone. Tap the box and use the microphone key on the keyboard, or type.";
+  }
+  if (isIos()) return "This browser can't turn speech into text here. Tap the box and use the microphone key on the keyboard, or type.";
+  return "This browser can't turn speech into text. Use the mic button on the keyboard, type, or open the app in Chrome.";
+}
+
+// Mic mode: "hinglish" (default, listens in Hindi and writes romanized Hinglish) or "english".
+function micMode() {
+  try { return localStorage.getItem("dr-mic-mode") === "english" ? "english" : "hinglish"; } catch { return "hinglish"; }
+}
+
+function setMicMode(mode) {
+  try { localStorage.setItem("dr-mic-mode", mode === "english" ? "english" : "hinglish"); } catch { /* ignore */ }
+}
+
+function micModeToggle() {
+  const mode = micMode();
+  return `<div class="mic-mode" role="radiogroup" aria-label="Mic language">
+      <button type="button" id="mic-mode-hinglish" data-mic-mode="hinglish" role="radio" aria-checked="${mode === "hinglish"}">Hinglish</button>
+      <button type="button" id="mic-mode-english" data-mic-mode="english" role="radio" aria-checked="${mode === "english"}">English</button>
+    </div>`;
+}
+
+function convertButton(targetId) {
+  return `<button type="button" class="btn secondary convert-btn" data-convert="${targetId}" style="margin-top:10px">Convert</button>`;
+}
+
 function fillOptions() {
   const box = sheet.querySelector("#voice-options");
   const reply = sheet.querySelector("#voice-reply");
-  if (reply) reply.textContent = state.voiceReply || "";
+  if (reply) reply.textContent = romanizeHinglish(state.voiceReply || "");
   if (!box) return;
   box.innerHTML = state.voiceOptions.map((option) =>
-    `<button type="button" class="btn secondary option" data-pick="${esc(option.id)}">${esc(option.title)}</button>`,
+    `<button type="button" class="btn secondary option" data-pick="${esc(option.id)}">${esc(romanizeHinglish(option.title))}</button>`,
   ).join("");
 }
 
 let recognition = null;
+let listenSession = 0;
+// Hidden Devanagari originals, kept only in memory, keyed by the romanized text shown.
+const hiddenOriginals = new Map();
+// Which script each box last got from Convert, so pressing Convert again goes back.
+const boxScript = new WeakMap();
+
+function rememberOriginal(shown, raw) {
+  if (!shown || !raw || !hasDevanagari(raw)) return;
+  hiddenOriginals.set(shown.trim().toLowerCase(), raw.trim());
+  if (hiddenOriginals.size > 50) hiddenOriginals.delete(hiddenOriginals.keys().next().value);
+}
 
 function micMessage(code) {
-  const ios = /iPhone|iPad|iPod/i.test(navigator.userAgent);
-  if (code === "not-allowed" || code === "service-not-allowed" || code === "audio-capture") {
-    return ios ? t(lang(), "iphoneMic") : (lang() === "en"
-      ? "The microphone is blocked. Allow the microphone for this site, or type the words below."
-      : lang() === "hi" ? "माइक बंद है। इस साइट के लिए माइक की अनुमति दें, या नीचे टाइप करें।"
-      : "Mic band hai. Is site ke liye mic allow karo, ya neeche type karo.");
+  const ios = isIos();
+  if (code === "not-allowed" || code === "service-not-allowed") {
+    return ios
+      ? "The microphone is blocked. Allow microphone and speech recognition for this app in iPhone Settings, or tap the box and use the microphone key on the keyboard."
+      : "The microphone is blocked. Allow the microphone for this site in the browser settings, or tap the box and use the mic button on the keyboard.";
   }
-  if (code === "network") return t(lang(), "offline");
-  return t(lang(), "hearFail");
+  if (code === "audio-capture") return "No microphone was found or it is busy. Close other apps that use the mic, or type the words below.";
+  if (code === "network") return "Speech needs internet. Check the connection, or type the words below.";
+  if (code === "language-not-supported") return "This phone can't listen in that language. Switch the mic mode, or type the words below.";
+  if (code === "no-speech") return "I didn't hear anything. Tap the mic and speak again, or type below.";
+  if (code === "timeout") return "Listening stopped. Tap the mic and speak again, or type below.";
+  return "I didn't catch that. Tap the mic and try again, or type below.";
+}
+
+function setMicState(text) {
+  const el = sheet.querySelector("#mic-state");
+  if (el) el.textContent = text || "";
 }
 
 function showVoiceMessage(text) {
   const live = sheet.querySelector("#live-transcript");
-  if (live) live.textContent = text;
-  toast(text);
+  const safe = romanizeHinglish(text);
+  if (live) live.textContent = safe;
+  setMicState("");
+  toast(safe);
 }
 
 function resetMic() {
@@ -529,65 +618,217 @@ function resetMic() {
   if (mic) {
     mic.classList.remove("live");
     mic.textContent = t(lang(), "tapSpeak");
+    mic.removeAttribute("aria-pressed");
   }
+}
+
+function stopListening() {
+  const rec = recognition;
+  if (!rec) return;
+  setMicState("Stopping…");
+  try { rec.stop(); } catch { /* already stopped */ }
+  // If the engine never answers stop(), end it ourselves.
+  setTimeout(() => { if (recognition === rec && rec._finish) rec._finish(); }, 1500);
+}
+
+// Puts the recognized words in the input box. Nothing is saved until Go.
+function deliverHeard(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return;
+  const shown = romanizeHinglish(text);
+  rememberOriginal(shown, text);
+  const box = sheet.querySelector("#voice-fallback");
+  if (box) {
+    box.value = shown;
+    boxScript.delete(box);
+  }
+  const live = sheet.querySelector("#live-transcript");
+  if (live) live.textContent = "";
+  setMicState("Heard. Check the words, tap Convert if you want, then tap " + t(lang(), "go") + ".");
 }
 
 function listen() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
-    showVoiceMessage(/iPhone|iPad|iPod/i.test(navigator.userAgent) ? t(lang(), "iphoneMic") : t(lang(), "noMic"));
+    showVoiceMessage(unsupportedMicWord());
     return false;
+  }
+  if (recognition && state.listening) {
+    stopListening();
+    return true;
   }
   try { recognition?.abort?.(); } catch { /* already stopped */ }
   let rec;
   try { rec = new SR(); } catch {
-    showVoiceMessage(t(lang(), "noMic"));
+    showVoiceMessage(unsupportedMicWord());
     return false;
   }
+  const session = ++listenSession;
   recognition = rec;
-  let heard = false;
-  let failed = false;
-  rec.lang = speechCode(lang());
+  const finals = [];
+  let interim = "";
+  let errorCode = "";
+  let finished = false;
+  const mode = micMode();
+  rec.lang = mode === "english" ? "en-IN" : "hi-IN";
   rec.interimResults = true;
   rec.continuous = false;
-  rec.onresult = (event) => {
-    let text = "";
-    let finalText = "";
-    for (let i = event.resultIndex; i < event.results.length; i += 1) {
-      text += event.results[i][0].transcript;
-      if (event.results[i].isFinal) finalText = text;
+  rec.maxAlternatives = 1;
+
+  const collect = (event) => {
+    // Rebuild from the whole list each time, so Android repeats and iOS
+    // interim-only results both end up as one clean sentence.
+    const done = [];
+    let liveText = "";
+    const results = event.results || [];
+    for (let i = 0; i < results.length; i += 1) {
+      const piece = String(results[i]?.[0]?.transcript || "").trim();
+      if (!piece) continue;
+      if (results[i].isFinal) done.push(piece);
+      else liveText += (liveText ? " " : "") + piece;
     }
-    const live = sheet.querySelector("#live-transcript");
-    if (live) live.textContent = text;
-    if (finalText && !heard) {
-      heard = true;
-      runTranscript(finalText);
+    if (done.length) {
+      finals.length = 0;
+      for (const piece of done) {
+        if (finals.length && finals[finals.length - 1].toLowerCase() === piece.toLowerCase()) continue;
+        finals.push(piece);
+      }
     }
+    if (liveText) interim = liveText;
+    else if (done.length) interim = "";
+    const text = [finals.join(" "), interim].filter(Boolean).join(" ").trim();
+    const el = sheet.querySelector("#live-transcript");
+    if (el && text) el.textContent = romanizeHinglish(text);
   };
-  rec.onerror = (event) => {
-    failed = true;
+
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(rec._timer);
+    clearTimeout(rec._hard);
+    if (session !== listenSession) return;
+    recognition = null;
     resetMic();
-    if (event?.error === "aborted") return;
-    showVoiceMessage(micMessage(event?.error));
+    if (!sheet.open) return;
+    let text = finals.join(" ").trim();
+    // iOS often never marks a result as final: use the last interim words.
+    if (!text && interim.trim()) text = interim.trim();
+    if (text) {
+      deliverHeard(text);
+      return;
+    }
+    if (errorCode === "aborted") { setMicState(""); return; }
+    showVoiceMessage(micMessage(errorCode || "no-speech"));
+  };
+  rec._finish = finish;
+
+  rec.onstart = () => { if (!finished) setMicState(mode === "english" ? "Listening in English… Speak now." : "Listening in Hindi… Speak now."); };
+  rec.onspeechend = () => { try { rec.stop(); } catch { /* done */ } };
+  rec.onresult = (event) => { if (!finished) collect(event); };
+  rec.onerror = (event) => {
+    errorCode = String(event?.error || "");
+    // Some engines fire onerror without onend.
+    setTimeout(() => { if (!finished) finish(); }, 400);
   };
   rec.onend = () => {
-    clearTimeout(rec._timer);
-    resetMic();
-    if (!heard && !failed && sheet.open) showVoiceMessage(t(lang(), "hearFail"));
+    // Give a late final result a moment to arrive (seen on some phones).
+    setTimeout(finish, 250);
   };
   try {
     rec.start();
   } catch (error) {
+    recognition = null;
     resetMic();
     showVoiceMessage(micMessage(error?.name === "NotAllowedError" ? "not-allowed" : ""));
     return false;
   }
-  rec._timer = setTimeout(() => { try { rec.stop(); } catch { /* done */ } }, 15000);
+  // Stop after 15 seconds of listening; hard stop at 20 seconds no matter what.
+  rec._timer = setTimeout(() => { try { rec.stop(); } catch { /* done */ } setTimeout(finish, 1500); }, 15000);
+  rec._hard = setTimeout(() => { try { rec.abort(); } catch { /* done */ } finish(); }, 20000);
   state.listening = true;
   const mic = sheet.querySelector("#mic");
   mic?.classList.add("live");
-  if (mic) mic.textContent = t(lang(), "listening");
+  if (mic) {
+    mic.textContent = t(lang(), "listening") + " (tap to stop)";
+    mic.setAttribute("aria-pressed", "true");
+  }
+  const live = sheet.querySelector("#live-transcript");
+  if (live) live.textContent = "";
+  setMicState(mode === "english" ? "Starting… Speak in English." : "Starting… Speak in Hindi.");
   return true;
+}
+
+function cancelListening() {
+  listenSession += 1;
+  const rec = recognition;
+  recognition = null;
+  state.listening = false;
+  if (!rec) return;
+  clearTimeout(rec._timer);
+  clearTimeout(rec._hard);
+  try { rec.abort(); } catch { /* done */ }
+}
+
+// ---------- Convert: Hinglish <-> English ----------
+
+const HINGLISH_MARKERS = new Set([
+  "kal", "aaj", "parso", "parson", "subah", "shaam", "sham", "raat", "dopahar", "baje", "karna", "karo",
+  "lena", "lana", "laana", "dena", "jaana", "jana", "hai", "hain", "ko", "ka", "ki", "ke", "se", "mein",
+  "nahi", "mujhe", "mera", "meri", "aur", "doodh", "paani", "dawai", "dawa", "ghar", "yaad", "dilana",
+  "somvar", "mangalvar", "budhvar", "guruvar", "shukravar", "shanivar", "ravivar", "roz", "ghante", "baad",
+  "abhi", "phir", "bharna", "hoga", "kya", "hua", "gaya", "mummy", "sabzi", "kapde", "jaldi",
+]);
+
+function looksHinglish(text) {
+  if (hasDevanagari(text)) return true;
+  const words = String(text || "").toLowerCase().replace(/[^a-z\s]/g, " ").split(/\s+/).filter(Boolean);
+  return words.some((w) => HINGLISH_MARKERS.has(w));
+}
+
+async function convertBox(targetId, button) {
+  const box = sheet.querySelector("#" + targetId);
+  if (!box) return;
+  const text = String(box.value || "").trim();
+  if (!text) {
+    toast("Type, paste or speak something first.");
+    return;
+  }
+  const last = boxScript.get(box);
+  let to;
+  if (last && last.text === text) to = last.script === "en" ? "hi" : "en";
+  else to = looksHinglish(text) ? "en" : "hi";
+  const before = button ? button.textContent : "";
+  const done = markBusy(button, "Translating…");
+  const status = sheet.querySelector("#mic-state");
+  if (status) status.textContent = "Translating…";
+  try {
+    const hidden = to === "en" ? (hiddenOriginals.get(text.toLowerCase()) || (hasDevanagari(text) ? text : "")) : "";
+    const data = await call("convert", { text, to, devanagari: hidden || "" });
+    let out = romanizeHinglish(String(data.text || "").trim());
+    if (!out) throw new Error("Could not convert that. Try again.");
+    if (to === "hi" && data.devanagari) rememberOriginal(out, data.devanagari);
+    box.value = out;
+    boxScript.set(box, { text: out, script: to });
+    if (status) status.textContent = to === "en" ? "Converted to English." : "Converted to Hinglish.";
+  } catch (error) {
+    if (error?.notConnected || error?.unauthorized) {
+      sendToConnect(error.message);
+      return;
+    }
+    const msg = /unknown action/i.test(error?.message || "")
+      ? "Convert needs the updated Google script. Please try again after the update."
+      : (error?.message || "Could not convert that. Try again.");
+    if (status) status.textContent = "";
+    toast(msg);
+  } finally {
+    done();
+    if (button && button.isConnected && before) button.textContent = before;
+  }
+}
+
+// Before using or saving text: any Devanagari is turned into romanized Hinglish.
+function cleanForSave(text) {
+  return romanizeHinglish(String(text ?? "")).trim();
 }
 
 // Never let a voice failure be silent.
@@ -596,7 +837,7 @@ async function runTranscript(text) {
   if (reply) reply.textContent = busyWord();
   const done = markBusy(sheet.querySelector("#voice-go"));
   try {
-    await handleTranscript(text);
+    await handleTranscript(cleanForSave(text));
   } catch (error) {
     if (error?.notConnected || error?.unauthorized) {
       sendToConnect(error.message);
@@ -726,8 +967,8 @@ function openTask(id) {
   const task = state.tasks.find((item) => item.id === id);
   if (!task) return;
   state.contextTaskId = id;
-  openSheet(`<h2>${esc(task.title)}</h2>
-    <p class="when">${esc(whenOf(task) || t(lang(), "noTime"))} · ${esc(statusWord(task))}</p>
+  openSheet(`<h2>${esc(romanizeHinglish(task.title))}</h2>
+    <p class="when">${whenOf(task) ? esc(whenOf(task)) + " · " : ""}${esc(statusWord(task))}</p>
     <button type="button" class="btn primary" data-action="${task.status === "done" ? "undo" : "done"}" data-id="${esc(task.id)}">${esc(task.status === "done" ? t(lang(), "undo") : t(lang(), "done"))}</button>
     <h2 style="margin-top:18px">${esc(t(lang(), "when"))}</h2>
     <button type="button" class="btn secondary" data-action="snooze" data-minutes="15" data-id="${esc(task.id)}">${esc(t(lang(), "in15"))}</button>
@@ -788,6 +1029,7 @@ document.addEventListener("click", async (event) => {
         <form id="type-form">
           <label for="task-input">${esc(t(lang(), "whatTask"))}</label>
           <textarea id="task-input" placeholder="${esc(t(lang(), "typeHint"))}"></textarea>
+          ${convertButton("task-input")}
           <button type="submit" class="btn primary" id="add-task" style="margin-top:12px">${esc(t(lang(), "add"))}</button>
         </form>
         <button type="button" class="btn ghost" id="sheet-close" style="margin-top:10px">${esc(t(lang(), "close"))}</button>`);
@@ -807,6 +1049,7 @@ document.addEventListener("click", async (event) => {
         <p>${esc(t(lang(), "pasteHint"))}</p>
         <label class="sr" for="paste-input">${esc(t(lang(), "paste"))}</label>
         <textarea id="paste-input"></textarea>
+        ${convertButton("paste-input")}
         <button type="button" class="btn secondary" id="preview-paste" style="margin-top:12px">${esc(t(lang(), "preview"))}</button>
         <div id="paste-preview"></div>
         <button type="button" class="btn ghost" id="sheet-close" style="margin-top:10px">${esc(t(lang(), "close"))}</button>`);
@@ -828,6 +1071,20 @@ document.addEventListener("click", async (event) => {
       listen();
       return;
     }
+    if (button.dataset.micMode) {
+      if (state.listening) stopListening();
+      setMicMode(button.dataset.micMode);
+      for (const b of sheet.querySelectorAll("[data-mic-mode]")) {
+        b.setAttribute("aria-checked", String(b.dataset.micMode === micMode()));
+      }
+      setMicState(micMode() === "english" ? "Mic listens in English." : "Mic listens in Hindi and writes Hinglish.");
+      return;
+    }
+    if (button.dataset.convert) {
+      if (state.listening) stopListening();
+      await convertBox(button.dataset.convert, button);
+      return;
+    }
     if (button.id === "voice-go") {
       const text = sheet.querySelector("#voice-fallback")?.value || "";
       if (!text.trim()) {
@@ -839,11 +1096,11 @@ document.addEventListener("click", async (event) => {
     }
     if (button.dataset.pick) {
       const id = button.dataset.pick;
-      const phrase = state.voiceReply.includes("हो गया") || sheet.dataset.kind === "add"
+      const phrase = /ho gaya|done/i.test(state.voiceReply) || sheet.dataset.kind === "add"
         ? ""
         : "";
       const task = state.tasks.find((item) => item.id === id) || state.voiceOptions.find((item) => item.id === id);
-      const transcript = /done|हो गया|ho gaya/i.test(state.voiceReply)
+      const transcript = /done|ho gaya/i.test(state.voiceReply)
         ? `${task?.title || ""} ho gaya`
         : `what happened with ${task?.title || ""}`;
       state.contextTaskId = id;
@@ -860,7 +1117,7 @@ document.addEventListener("click", async (event) => {
       }
       box.innerHTML = `${data.skipped ? `<p>${esc(t(lang(), "skipped"))}: ${data.skipped}</p>` : ""}
         <ul class="plain-list" id="preview-list">${data.items.map((item, index) =>
-          `<li><button type="button" class="btn secondary preview-row" data-index="${index}" aria-pressed="true" style="margin-top:8px">${esc(item.title)}${item.whenLabel ? ` · ${esc(item.whenLabel)}` : ""}</button></li>`,
+          `<li><button type="button" class="btn secondary preview-row" data-index="${index}" aria-pressed="true" style="margin-top:8px">${esc(romanizeHinglish(item.title))}${item.whenLabel ? ` · ${esc(item.whenLabel)}` : ""}</button></li>`,
         ).join("")}</ul>
         <button type="button" class="btn primary" id="confirm-paste" style="margin-top:12px">${esc(t(lang(), "addSelected"))}</button>`;
       box.dataset.items = JSON.stringify(data.items);
@@ -1060,7 +1317,7 @@ document.addEventListener("click", async (event) => {
 document.addEventListener("submit", async (event) => {
   if (event.target.id !== "type-form") return;
   event.preventDefault();
-  const text = sheet.querySelector("#task-input")?.value || "";
+  const text = cleanForSave(sheet.querySelector("#task-input")?.value || "");
   if (!text.trim()) {
     toast(t(lang(), "needTask"));
     return;
@@ -1202,3 +1459,40 @@ async function boot() {
 }
 
 boot();
+
+// ---------- WhatsApp share ----------
+// "Reminder: Buy milk – Thu Dec 17, 5:00 PM". Opens WhatsApp with the text ready.
+function shareTextFor(task) {
+  const title = romanizeHinglish(task.title || "").trim();
+  const timed = (task.reminders || []).find((r) => r && r.kind !== "location" && r.dueAt && !Number.isNaN(new Date(r.dueAt).getTime()));
+  if (!timed) return `Reminder: ${title}`;
+  const d = new Date(timed.dueAt);
+  const day = new Intl.DateTimeFormat("en-US", { timeZone: TIME_ZONE, weekday: "short", month: "short", day: "numeric" })
+    .formatToParts(d).reduce((acc, p) => ({ ...acc, [p.type]: p.value }), {});
+  const clock = new Intl.DateTimeFormat("en-US", { timeZone: TIME_ZONE, hour: "numeric", minute: "2-digit", hour12: true }).format(d);
+  return `Reminder: ${title} – ${day.weekday} ${day.month} ${day.day}, ${clock}`;
+}
+
+function shareLink(task) {
+  const href = `https://wa.me/?text=${encodeURIComponent(shareTextFor(task))}`;
+  const label = `Share on WhatsApp: ${romanizeHinglish(task.title || "")}`;
+  return `<a class="share-wa" data-share="1" href="${esc(href)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(label)}" title="Share on WhatsApp"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2zm0 18.2c-1.5 0-2.9-.4-4.1-1.1l-.3-.2-3 .8.8-2.9-.2-.3A8.2 8.2 0 1 1 12 20.2zm4.5-6.1c-.2-.1-1.5-.7-1.7-.8-.2-.1-.4-.1-.6.1l-.8 1c-.1.2-.3.2-.5.1a6.7 6.7 0 0 1-3.3-2.9c-.3-.4.2-.4.7-1.3.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.6-.4h-.5c-.2 0-.4.1-.7.3-.2.3-.9.9-.9 2.1s.9 2.4 1 2.6a9.6 9.6 0 0 0 3.8 3.4c1.4.6 2 .7 2.7.6.4-.1 1.5-.6 1.7-1.2.2-.6.2-1.1.1-1.2z"/></svg></a>`;
+}
+
+// Any Devanagari typed, dictated by the keyboard mic, or pasted into a text box is
+// turned into romanized Hinglish right away, so Hindi script never appears.
+document.addEventListener("input", (event) => {
+  const el = event.target;
+  if (!el || !(el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && el.type !== "hidden"))) return;
+  if (el.id === "setup-key") return;
+  if (!hasDevanagari(el.value)) return;
+  const before = el.value;
+  const start = el.selectionStart;
+  const head = start == null ? before : before.slice(0, start);
+  el.value = romanizeHinglish(before);
+  rememberOriginal(el.value, before);
+  try {
+    const pos = Math.min(el.value.length, romanizeHinglish(head).length);
+    el.setSelectionRange(pos, pos);
+  } catch { /* some inputs do not support selection */ }
+});
