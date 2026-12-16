@@ -394,3 +394,12 @@ button[disabled], button[aria-busy="true"] { opacity: 0.6; cursor: progress; }
 /* WhatsApp share on each task */
 .share-wa { display: inline-flex; align-items: center; justify-content: center; min-width: 52px; min-height: 52px; border-radius: 14px; color: #128C7E; align-self: center; }
 .share-wa:focus-visible { outline: 3px solid var(--green); }
+
+/* Subtle syncing dot while the list refreshes in the background */
+.sync-dot { display: none; }
+body.syncing .sync-dot {
+  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  background: #0B5340; opacity: .45; margin-left: 6px; vertical-align: middle;
+  animation: syncPulse 1.2s ease-in-out infinite;
+}
+@keyframes syncPulse { 0%,100% { opacity: .2; } 50% { opacity: .6; } }

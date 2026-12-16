@@ -123,7 +123,8 @@ function normUser(user) {
   const out = { ...(user || {}) };
   if ("morningTime" in out) out.morningTime = normTime(out.morningTime);
   if ("snoozeMinutes" in out) out.snoozeMinutes = Number(out.snoozeMinutes) || 60;
-  if ("language" in out && !["en", "hi", "hinglish"].includes(String(out.language))) out.language = "en";
+  // Hindi is no longer a choice: a saved "hi" becomes Hinglish.
+  if ("language" in out && !["en", "hinglish"].includes(String(out.language))) out.language = String(out.language) === "hi" ? "hinglish" : "en";
   if ("textSize" in out) out.textSize = String(out.textSize) === "extra" ? "extra" : "large";
   return out;
 }
@@ -345,10 +346,10 @@ function renderHome() {
   return `<header class="mast">
       <h1>${esc(t(lang(), "appName"))}</h1>
       <p class="tagline">${esc(t(lang(), "tagline"))}</p>
+      <span class="sync-dot" aria-hidden="true"></span>
     </header>
     <div class="lang" role="radiogroup" aria-label="${esc(t(lang(), "language"))}">
       <button type="button" id="lang-en" data-lang="en" role="radio" aria-checked="${lang() === "en"}">English</button>
-      <button type="button" id="lang-hi" data-lang="hi" role="radio" aria-checked="${storedLang() === "hi"}">Hindi</button>
       <button type="button" id="lang-hinglish" data-lang="hinglish" role="radio" aria-checked="${lang() === "hinglish"}">Hinglish</button>
     </div>
     <div class="actions primary-actions">
@@ -393,7 +394,6 @@ function renderSettings() {
       <h2>${esc(t(lang(), "language"))}</h2>
       <div class="lang" role="radiogroup" aria-label="${esc(t(lang(), "language"))}" style="margin:12px 0 0">
         <button type="button" id="lang-en" data-lang="en" role="radio" aria-checked="${lang() === "en"}">English</button>
-        <button type="button" id="lang-hi" data-lang="hi" role="radio" aria-checked="${storedLang() === "hi"}">Hindi</button>
         <button type="button" id="lang-hinglish" data-lang="hinglish" role="radio" aria-checked="${lang() === "hinglish"}">Hinglish</button>
       </div>
       <h2 style="margin-top:18px">${esc(t(lang(), "morning"))}</h2>
@@ -465,7 +465,7 @@ function renderSetup() {
 
 function renderScreen() {
   if (!state.ready) {
-    screen.textContent = t(lang(), "loading");
+    screen.textContent = "";
     return;
   }
   if (state.view === "setup") {
@@ -575,6 +575,9 @@ let recognition = null;
 let listenSession = 0;
 // Hidden Devanagari originals, kept only in memory, keyed by the romanized text shown.
 const hiddenOriginals = new Map();
+// The hidden Devanagari original that belongs to exactly what a box shows now.
+const boxOriginal = new WeakMap();
+const normKey = (v) => String(v || "").trim().toLowerCase().replace(/\s+/g, " ");
 // Which script each box last got from Convert, so pressing Convert again goes back.
 const boxScript = new WeakMap();
 
@@ -626,6 +629,7 @@ function stopListening() {
   const rec = recognition;
   if (!rec) return;
   setMicState("Stopping…");
+  rec._userStop?.();
   try { rec.stop(); } catch { /* already stopped */ }
   // If the engine never answers stop(), end it ourselves.
   setTimeout(() => { if (recognition === rec && rec._finish) rec._finish(); }, 1500);
@@ -641,6 +645,9 @@ function deliverHeard(raw) {
   if (box) {
     box.value = shown;
     boxScript.delete(box);
+    // Only this utterance's own Devanagari, tied to exactly these words.
+    if (hasDevanagari(text)) boxOriginal.set(box, { shown: normKey(shown), raw: text });
+    else boxOriginal.delete(box);
   }
   const live = sheet.querySelector("#live-transcript");
   if (live) live.textContent = "";
@@ -672,10 +679,38 @@ function listen() {
   const mode = micMode();
   rec.lang = mode === "english" ? "en-IN" : "hi-IN";
   rec.interimResults = true;
-  rec.continuous = false;
+  rec.continuous = true;
   rec.maxAlternatives = 1;
+  const committed = [];
+  let userStopped = false;
+  let startedAt = Date.now();
+  let lastHeardAt = Date.now();
+  let restarts = 0;
+  const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const SILENCE_MS = 2800;
+  const HARD_MS = 30000;
+
+  const joinNew = (list, piece) => {
+    // Add a segment unless it repeats the previous one.
+    const norm = piece.toLowerCase().replace(/\s+/g, " ");
+    if (!norm) return;
+    const prev = list.length ? list[list.length - 1].toLowerCase().replace(/\s+/g, " ") : "";
+    if (prev === norm) return;
+    // A restart sometimes repeats everything heard so far: replace instead of doubling.
+    if (prev && norm.startsWith(prev + " ")) { list[list.length - 1] = piece; return; }
+    list.push(piece);
+  };
+  const commitEngine = () => {
+    // The engine ended (pause). Keep what it heard before starting it again.
+    for (const piece of finals) joinNew(committed, piece);
+    if (!finals.length && interim.trim()) joinNew(committed, interim.trim());
+    finals.length = 0;
+    interim = "";
+  };
+  const currentText = () => [committed.join(" "), finals.join(" "), interim].filter(Boolean).join(" ").trim();
 
   const collect = (event) => {
+    lastHeardAt = Date.now();
     // Rebuild from the whole list each time, so Android repeats and iOS
     // interim-only results both end up as one clean sentence.
     const done = [];
@@ -696,7 +731,7 @@ function listen() {
     }
     if (liveText) interim = liveText;
     else if (done.length) interim = "";
-    const text = [finals.join(" "), interim].filter(Boolean).join(" ").trim();
+    const text = currentText();
     const el = sheet.querySelector("#live-transcript");
     if (el && text) el.textContent = romanizeHinglish(text);
   };
@@ -707,12 +742,12 @@ function listen() {
     clearTimeout(rec._timer);
     clearTimeout(rec._hard);
     if (session !== listenSession) return;
+    clearTimeout(rec._silence);
     recognition = null;
     resetMic();
     if (!sheet.open) return;
-    let text = finals.join(" ").trim();
-    // iOS often never marks a result as final: use the last interim words.
-    if (!text && interim.trim()) text = interim.trim();
+    commitEngine();
+    let text = committed.join(" ").trim();
     if (text) {
       deliverHeard(text);
       return;
@@ -722,18 +757,43 @@ function listen() {
   };
   rec._finish = finish;
 
-  rec.onstart = () => { if (!finished) setMicState(mode === "english" ? "Listening in English… Speak now." : "Listening in Hindi… Speak now."); };
-  rec.onspeechend = () => { try { rec.stop(); } catch { /* done */ } };
+  rec.onstart = () => { if (!finished) setMicState(mode === "english" ? "Listening in English… Speak now." : "Listening in Hinglish… Speak now."); };
+  // Do NOT stop on onspeechend or on the first final result: a short pause in
+  // the middle of a sentence is normal. Only silence, the user, or 30 s ends it.
   rec.onresult = (event) => { if (!finished) collect(event); };
   rec.onerror = (event) => {
     errorCode = String(event?.error || "");
-    // Some engines fire onerror without onend.
-    setTimeout(() => { if (!finished) finish(); }, 400);
+  };
+  const shouldKeepGoing = () => {
+    if (userStopped || finished || session !== listenSession) return false;
+    if (["not-allowed", "service-not-allowed", "audio-capture"].includes(errorCode)) return false;
+    if (Date.now() - startedAt >= HARD_MS) return false;
+    // Restart only while the sentence may still be going: recent speech, or
+    // nothing heard yet within the first few seconds.
+    const sinceHeard = Date.now() - lastHeardAt;
+    if (currentText()) return sinceHeard < SILENCE_MS;
+    return sinceHeard < 8000;
+  };
+  const restart = () => {
+    if (finished) return;
+    commitEngine();
+    if (!shouldKeepGoing() || restarts > 40) { finish(); return; }
+    restarts += 1;
+    const code = errorCode;
+    errorCode = "";
+    setTimeout(() => {
+      if (finished || session !== listenSession) return;
+      try { rec.start(); } catch {
+        // Engine busy: try once more, then finish with what we have.
+        setTimeout(() => { if (finished) return; try { rec.start(); } catch { finish(); } }, 300);
+      }
+    }, code === "no-speech" ? 50 : 120);
   };
   rec.onend = () => {
     // Give a late final result a moment to arrive (seen on some phones).
-    setTimeout(finish, 250);
+    setTimeout(() => { if (!finished) restart(); }, 250);
   };
+  rec._userStop = () => { userStopped = true; };
   try {
     rec.start();
   } catch (error) {
@@ -742,9 +802,23 @@ function listen() {
     showVoiceMessage(micMessage(error?.name === "NotAllowedError" ? "not-allowed" : ""));
     return false;
   }
-  // Stop after 15 seconds of listening; hard stop at 20 seconds no matter what.
-  rec._timer = setTimeout(() => { try { rec.stop(); } catch { /* done */ } setTimeout(finish, 1500); }, 15000);
-  rec._hard = setTimeout(() => { try { rec.abort(); } catch { /* done */ } finish(); }, 20000);
+  // After about 2.8 s of silence following the last speech, stop and use the text.
+  const checkSilence = () => {
+    if (finished) return;
+    const quiet = Date.now() - lastHeardAt;
+    const limit = currentText() ? SILENCE_MS : 8000;
+    if (quiet >= limit) {
+      userStopped = true;
+      try { rec.stop(); } catch { /* done */ }
+      setTimeout(() => { if (!finished) finish(); }, 1500);
+      return;
+    }
+    rec._silence = setTimeout(checkSilence, Math.max(150, limit - quiet));
+  };
+  rec._silence = setTimeout(checkSilence, SILENCE_MS);
+  // Hard stop at 30 seconds no matter what.
+  rec._hard = setTimeout(() => { userStopped = true; try { rec.stop(); } catch { /* done */ } setTimeout(() => { if (!finished) finish(); }, 1200); }, HARD_MS);
+  void IS_IOS;
   state.listening = true;
   const mic = sheet.querySelector("#mic");
   mic?.classList.add("live");
@@ -754,7 +828,7 @@ function listen() {
   }
   const live = sheet.querySelector("#live-transcript");
   if (live) live.textContent = "";
-  setMicState(mode === "english" ? "Starting… Speak in English." : "Starting… Speak in Hindi.");
+  setMicState(mode === "english" ? "Starting… Speak in English." : "Starting… Speak in Hinglish.");
   return true;
 }
 
@@ -766,6 +840,7 @@ function cancelListening() {
   if (!rec) return;
   clearTimeout(rec._timer);
   clearTimeout(rec._hard);
+  clearTimeout(rec._silence);
   try { rec.abort(); } catch { /* done */ }
 }
 
@@ -785,6 +860,15 @@ function looksHinglish(text) {
   return words.some((w) => HINGLISH_MARKERS.has(w));
 }
 
+// The hidden Devanagari must be the same sentence as the romanized box text:
+// same number of words (Latin words kept as they are), otherwise it is stale.
+function originalsMatch(raw, text) {
+  const a = romanizeHinglish(String(raw || "")).toLowerCase().split(/\s+/).filter(Boolean);
+  const b = String(text || "").toLowerCase().split(/\s+/).filter(Boolean);
+  if (!a.length || !b.length) return false;
+  return Math.abs(a.length - b.length) <= Math.max(1, Math.round(b.length * 0.25));
+}
+
 async function convertBox(targetId, button) {
   const box = sheet.querySelector("#" + targetId);
   if (!box) return;
@@ -802,11 +886,30 @@ async function convertBox(targetId, button) {
   const status = sheet.querySelector("#mic-state");
   if (status) status.textContent = "Translating…";
   try {
-    const hidden = to === "en" ? (hiddenOriginals.get(text.toLowerCase()) || (hasDevanagari(text) ? text : "")) : "";
+    let hidden = "";
+    if (to === "en") {
+      if (hasDevanagari(text)) hidden = text;
+      else {
+        const own = boxOriginal.get(box);
+        // Use the hidden original only if it belongs to exactly the text in the box now.
+        if (own && own.shown === normKey(text)) hidden = own.raw;
+        else {
+          const mapped = hiddenOriginals.get(text.toLowerCase()) || "";
+          if (mapped && originalsMatch(mapped, text)) hidden = mapped;
+        }
+        if (hidden && !originalsMatch(hidden, text)) hidden = "";
+      }
+    }
     const data = await call("convert", { text, to, devanagari: hidden || "" });
     let out = romanizeHinglish(String(data.text || "").trim());
     if (!out) throw new Error("Could not convert that. Try again.");
-    if (to === "hi" && data.devanagari) rememberOriginal(out, data.devanagari);
+    if (to === "hi" && data.devanagari) {
+      rememberOriginal(out, data.devanagari);
+      boxOriginal.set(box, { shown: normKey(out), raw: data.devanagari });
+    } else if (to === "en") {
+      // Keep the Hinglish + its original so Convert again can go back cleanly.
+      boxOriginal.set(box, { shown: normKey(text), raw: hidden, back: text });
+    }
     box.value = out;
     boxScript.set(box, { text: out, script: to });
     if (status) status.textContent = to === "en" ? "Converted to English." : "Converted to Hinglish.";
@@ -910,6 +1013,7 @@ async function refresh() {
 }
 
 async function setLanguage(next) {
+  if (next === "hi") next = "hinglish";
   const data = await api("/api/settings", { method: "PUT", body: { language: next } });
   applyUser(data.user);
   await refresh();
@@ -946,7 +1050,9 @@ async function enablePush() {
 }
 
 let watchId = null;
+let placesAllowed = false;
 function watchPlaces() {
+  if (!placesAllowed) return;
   const needs = state.tasks.some((task) => task.status === "pending" && (task.reminders || []).some((item) => item.kind === "location" && item.lat != null && item.status === "scheduled"));
   if (!needs || !navigator.geolocation) {
     if (watchId != null) navigator.geolocation.clearWatch(watchId);
@@ -1077,7 +1183,7 @@ document.addEventListener("click", async (event) => {
       for (const b of sheet.querySelectorAll("[data-mic-mode]")) {
         b.setAttribute("aria-checked", String(b.dataset.micMode === micMode()));
       }
-      setMicState(micMode() === "english" ? "Mic listens in English." : "Mic listens in Hindi and writes Hinglish.");
+      setMicState(micMode() === "english" ? "Mic listens in English." : "Mic listens in Hinglish.");
       return;
     }
     if (button.dataset.convert) {
@@ -1400,61 +1506,91 @@ window.addEventListener("unhandledrejection", (event) => {
   if (message) toast(message);
 });
 
-async function boot() {
-  registerWorker();
-  const linked = takeConnectFromLink();
-  try {
-    if (!cloudConfig()) {
-      state.ready = true;
-      state.view = "setup";
-      renderScreen();
-      return;
-    }
-    const data = await api("/api/session", { method: "POST", body: {} });
-    saveSnapshot(data);
-    applyUser(data.user || {});
-    state.tasks = (data.tasks || []).map(decorate);
-    state.notices = data.notices || [];
-    if (data.ntfyUrl) state.ntfyUrl = data.ntfyUrl;
-    state.ready = true;
+function setSyncing(on) {
+  state.syncing = Boolean(on);
+  document.body.classList.toggle("syncing", state.syncing);
+}
+
+function showCachedHome() {
+  const snap = readSnapshot();
+  if (snap) {
+    applyUser(snap.user || {});
+    state.tasks = (snap.tasks || []).map(decorate);
+    state.notices = snap.notices || [];
+  } else {
+    applyUser({});
+  }
+  state.ready = true;
+  state.view = "home";
+  renderScreen();
+}
+
+// Push, service worker and location are not needed to show the home screen:
+// start them a moment later, once the page is up.
+function laterSetup() {
+  setTimeout(async () => {
     if ("serviceWorker" in navigator) {
       const reg = await navigator.serviceWorker.register("sw.js").catch(() => null);
       if (reg) {
         const cfg = cloudConfig();
-        reg.active?.postMessage({ type: "config", url: cfg.url, key: cfg.key });
+        if (cfg) reg.active?.postMessage({ type: "config", url: cfg.url, key: cfg.key });
         navigator.serviceWorker.addEventListener("controllerchange", () => {
-          navigator.serviceWorker.controller?.postMessage({ type: "config", url: cfg.url, key: cfg.key });
+          const c = cloudConfig();
+          if (c) navigator.serviceWorker.controller?.postMessage({ type: "config", url: c.url, key: c.key });
         });
         const sub = await reg.pushManager?.getSubscription?.().catch(() => null);
         state.pushOn = Boolean(sub);
       }
     }
+  }, 1500);
+  setTimeout(() => { placesAllowed = true; watchPlaces(); }, 3000);
+}
+
+async function boot() {
+  const linked = takeConnectFromLink();
+  if (!cloudConfig()) {
+    state.ready = true;
+    state.view = "setup";
     renderScreen();
+    return;
+  }
+  // Open straight to the home screen with the last saved list. No loading text.
+  showCachedHome();
+  laterSetup();
+  const hadCache = Boolean(readSnapshot());
+  setSyncing(true);
+  try {
+    const data = await api("/api/session", { method: "POST", body: {} });
+    saveSnapshot(data);
+    const wasHi = String(data.user?.language || "") === "hi";
+    applyUser(data.user || {});
+    state.tasks = (data.tasks || []).map(decorate);
+    state.notices = data.notices || [];
+    if (data.ntfyUrl) state.ntfyUrl = data.ntfyUrl;
+    setSyncing(false);
+    // Update the list in place, unless the user is in the middle of something.
+    if (!sheet.open) renderScreen();
+    if (wasHi) api("/api/settings", { method: "PUT", body: { language: "hinglish" } }).catch(() => {});
     if (linked) toast("Connected ✓");
     setInterval(() => {
       if (sheet.open || state.view === "setup") return;
       refresh().catch(() => {});
     }, 20000);
   } catch (error) {
-    state.ready = true;
+    setSyncing(false);
     const wrongKey = Boolean(error?.unauthorized) || /unauthorized/i.test(error?.message || "");
-    if (wrongKey) localStorage.removeItem("dr-cloud");
-    if (cloudConfig() && !wrongKey) {
-      // Offline, or the sheet is briefly unreachable: keep the connection and show the last list.
-      const snap = readSnapshot();
-      if (snap) {
-        applyUser(snap.user || {});
-        state.tasks = (snap.tasks || []).map(decorate);
-        state.notices = snap.notices || [];
-      }
-      state.view = "home";
+    if (wrongKey) {
+      localStorage.removeItem("dr-cloud");
+      state.view = "setup";
       renderScreen();
-      toast(t(lang(), "offline"));
+      toast("The sync key is not right. Check it and try again.");
       return;
     }
-    state.view = "setup";
-    renderScreen();
-    toast(wrongKey ? "The sync key is not right. Check it and try again." : (error.message || t(lang(), "offline")));
+    if (!hadCache) toast(t(lang(), "offline"));
+    setInterval(() => {
+      if (sheet.open || state.view === "setup") return;
+      refresh().catch(() => {});
+    }, 20000);
   }
 }
 
@@ -1485,6 +1621,12 @@ document.addEventListener("input", (event) => {
   const el = event.target;
   if (!el || !(el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && el.type !== "hidden"))) return;
   if (el.id === "setup-key") return;
+  // The user changed the words: any hidden original or Convert memory for this box is stale.
+  if (boxOriginal.has(el)) {
+    const own = boxOriginal.get(el);
+    if (!(own && own.shown === normKey(el.value))) boxOriginal.delete(el);
+  }
+  boxScript.delete(el);
   if (!hasDevanagari(el.value)) return;
   const before = el.value;
   const start = el.selectionStart;

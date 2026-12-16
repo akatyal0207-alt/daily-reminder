@@ -13,10 +13,21 @@
     <link rel="icon" href="icon-192.png">
     <link rel="apple-touch-icon" href="icon-192.png">
     <link rel="stylesheet" href="styles.css">
+    <link rel="modulepreload" href="app.js">
+    <link rel="modulepreload" href="lib/format.js">
+    <link rel="modulepreload" href="lib/i18n.js">
+    <link rel="modulepreload" href="lib/parse.js">
+    <link rel="modulepreload" href="lib/time.js">
+    <link rel="modulepreload" href="lib/voice.js">
+    <link rel="modulepreload" href="lib/hinglish.js">
+    <link rel="modulepreload" href="lib/whatsapp.js">
+    <link rel="modulepreload" href="lib/text.js">
+    <link rel="modulepreload" href="lib/schedule.js">
+    <link rel="modulepreload" href="lib/notify.js">
   </head>
   <body>
     <div class="app">
-      <div id="screen" aria-live="polite">Loading…</div>
+      <div id="screen" aria-live="polite"></div>
       <div id="toast" role="status"></div>
       <nav class="tabbar" aria-label="Sections">
         <button type="button" id="nav-home" data-view="home">Home</button>
@@ -34,7 +45,8 @@
         var screen = document.getElementById("screen");
         var failed = false;
         function stillLoading() {
-          return screen && /^\s*Loading/.test(screen.textContent || "");
+          // The app has started once it has drawn the home or setup screen.
+          return screen && !document.getElementById("open-type") && !screen.querySelector("form, input, button");
         }
         function showProblem() {
           if (!stillLoading() || document.getElementById("load-problem")) return;
