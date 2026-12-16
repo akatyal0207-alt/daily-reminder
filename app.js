@@ -52,12 +52,71 @@ function say(text) {
   window.speechSynthesis.speak(utterance);
 }
 
+function toastHost() {
+  if (!sheet.open) return toastBox;
+  let host = sheet.querySelector("#sheet-toast");
+  if (!host) {
+    host = document.createElement("div");
+    host.id = "sheet-toast";
+    host.setAttribute("role", "alert");
+    sheet.appendChild(host);
+  }
+  return host;
+}
+
 function toast(message, undoId) {
-  toastBox.innerHTML = `<div class="toast"><span>${esc(message)}</span>${
+  const host = toastHost();
+  if (host !== toastBox) toastBox.innerHTML = "";
+  host.innerHTML = `<div class="toast"><span>${esc(message)}</span>${
     undoId ? `<button type="button" id="toast-undo" data-action="undo" data-id="${esc(undoId)}">${esc(t(lang(), "undo"))}</button>` : ""
   }</div>`;
-  clearTimeout(toastBox._timer);
-  toastBox._timer = setTimeout(() => { toastBox.innerHTML = ""; }, 8000);
+  clearTimeout(host._timer);
+  host._timer = setTimeout(() => { host.innerHTML = ""; }, 9000);
+}
+
+// A button shows it is working, so a slow Google Sheet never looks like nothing happened.
+function markBusy(button, label) {
+  if (!button) return () => {};
+  const before = button.innerHTML;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  if (label) button.textContent = label;
+  return () => {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+    if (label && button.isConnected) button.innerHTML = before;
+  };
+}
+
+function busyWord() {
+  return lang() === "hi" ? "सेव हो रहा है…" : lang() === "hinglish" ? "Save ho raha hai…" : "Saving…";
+}
+
+function connectFirstWord() {
+  return lang() === "hi" ? "पहले ऐप को अपनी Google Sheet से जोड़ें (Connect)।"
+    : lang() === "hinglish" ? "Pehle app ko apni Google Sheet se connect karo."
+    : "First connect the app to your Google Sheet. Use the Connect screen.";
+}
+
+// Google Sheets can turn "08:00" into a date like "Sat Dec 30 1899 08:00:00 GMT-0800". Always give back "HH:MM".
+function normTime(value) {
+  const text = String(value ?? "").trim();
+  let m = text.match(/^(\d{1,2}):(\d{2})/);
+  if (!m) m = text.match(/(\d{1,2}):(\d{2}):\d{2}/);
+  if (!m) m = text.match(/T(\d{2}):(\d{2})/);
+  if (!m) return "08:00";
+  const h = Math.min(23, Number(m[1]));
+  const min = Math.min(59, Number(m[2]));
+  return String(h).padStart(2, "0") + ":" + String(min).padStart(2, "0");
+}
+
+function normUser(user) {
+  const out = { ...(user || {}) };
+  if ("morningTime" in out) out.morningTime = normTime(out.morningTime);
+  if ("snoozeMinutes" in out) out.snoozeMinutes = Number(out.snoozeMinutes) || 60;
+  if ("language" in out && !["en", "hi", "hinglish"].includes(String(out.language))) out.language = "en";
+  if ("textSize" in out) out.textSize = String(out.textSize) === "extra" ? "extra" : "large";
+  return out;
 }
 
 // The built-in web app link from config.js, or "" while it is still the placeholder.
@@ -83,20 +142,35 @@ function saveCloud(url, key) {
 
 async function call(action, extra = {}) {
   const cfg = cloudConfig();
-  if (!cfg?.url || !cfg?.key) throw new Error("Connect the sheet first. Open Settings.");
+  if (!cfg?.url || !cfg?.key) {
+    const err = new Error(connectFirstWord());
+    err.notConnected = true;
+    throw err;
+  }
   let response;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 45000) : null;
   try {
     response = await fetch(cfg.url, {
-    method: "POST",
-    headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: JSON.stringify({ action, key: cfg.key, ...extra }),
-    redirect: "follow",
-    cache: "no-store",
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({ action, key: cfg.key, ...extra }),
+      redirect: "follow",
+      cache: "no-store",
+      signal: controller?.signal,
     });
   } catch {
     throw new Error(t(lang(), "offline"));
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  const data = await response.json().catch(() => ({}));
+  const data = await response.json().catch(() => null);
+  if (!data) throw new Error("Your Google Sheet did not answer properly. Try again in a minute.");
+  if (!data.ok && /unauthorized/i.test(data.error || "")) {
+    const err = new Error("The sync key is not right. Connect again.");
+    err.unauthorized = true;
+    throw err;
+  }
   if (!data.ok) throw new Error(data.error || t(lang(), "offline"));
   if (data.ntfyUrl) state.ntfyUrl = data.ntfyUrl;
   return data;
@@ -194,7 +268,7 @@ async function voiceLocally({ transcript, contextTaskId }) {
 }
 
 function applyUser(user) {
-  state.user = { ...state.user, ...user };
+  state.user = normUser({ ...state.user, ...normUser(user) });
   document.documentElement.lang = state.user.language === "en" ? "en" : "hi";
   document.documentElement.dataset.text = state.user.textSize === "extra" ? "extra" : "large";
   document.title = t(lang(), "appName");
@@ -365,11 +439,11 @@ function renderSetup() {
   return `<header class="mast"><h1>${esc(t(lang(), "appName"))}</h1><p class="tagline">${esc(t(lang(), "tagline"))}</p></header>
     <section class="panel">
       <h2>Connect your sheet</h2>
-      <p>Paste the Apps Script web app link and the sync key. They stay on this phone only.</p>
-      <label for="setup-url">Web app link</label>
-      <input id="setup-url" type="url" autocomplete="off" value="${esc(builtInBackendUrl())}" placeholder="https://script.google.com/macros/s/…/exec">
+      <p>One time only. Open your private <b>Connect link</b> and tap <b>Open Daily Reminder</b>. Or paste the sync key (or the whole connect link) here. It stays on this phone only.</p>
+      ${builtInBackendUrl() ? `<input id="setup-url" type="hidden" value="${esc(builtInBackendUrl())}">` : `<label for="setup-url">Web app link</label>
+      <input id="setup-url" type="url" autocomplete="off" placeholder="https://script.google.com/macros/s/…/exec">`}
       <label for="setup-key">Sync key</label>
-      <input id="setup-key" type="text" autocomplete="off">
+      <input id="setup-key" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
       <button type="button" class="btn primary" id="setup-save" style="margin-top:12px">Connect</button>
     </section>`;
 }
@@ -431,12 +505,48 @@ function fillOptions() {
 
 let recognition = null;
 
+function micMessage(code) {
+  const ios = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+  if (code === "not-allowed" || code === "service-not-allowed" || code === "audio-capture") {
+    return ios ? t(lang(), "iphoneMic") : (lang() === "en"
+      ? "The microphone is blocked. Allow the microphone for this site, or type the words below."
+      : lang() === "hi" ? "माइक बंद है। इस साइट के लिए माइक की अनुमति दें, या नीचे टाइप करें।"
+      : "Mic band hai. Is site ke liye mic allow karo, ya neeche type karo.");
+  }
+  if (code === "network") return t(lang(), "offline");
+  return t(lang(), "hearFail");
+}
+
+function showVoiceMessage(text) {
+  const live = sheet.querySelector("#live-transcript");
+  if (live) live.textContent = text;
+  toast(text);
+}
+
+function resetMic() {
+  state.listening = false;
+  const mic = sheet.querySelector("#mic");
+  if (mic) {
+    mic.classList.remove("live");
+    mic.textContent = t(lang(), "tapSpeak");
+  }
+}
+
 function listen() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) return false;
+  if (!SR) {
+    showVoiceMessage(/iPhone|iPad|iPod/i.test(navigator.userAgent) ? t(lang(), "iphoneMic") : t(lang(), "noMic"));
+    return false;
+  }
   try { recognition?.abort?.(); } catch { /* already stopped */ }
-  const rec = new SR();
+  let rec;
+  try { rec = new SR(); } catch {
+    showVoiceMessage(t(lang(), "noMic"));
+    return false;
+  }
   recognition = rec;
+  let heard = false;
+  let failed = false;
   rec.lang = speechCode(lang());
   rec.interimResults = true;
   rec.continuous = false;
@@ -449,23 +559,54 @@ function listen() {
     }
     const live = sheet.querySelector("#live-transcript");
     if (live) live.textContent = text;
-    if (finalText) handleTranscript(finalText);
+    if (finalText && !heard) {
+      heard = true;
+      runTranscript(finalText);
+    }
   };
-  rec.onerror = () => {
-    state.listening = false;
-    const live = sheet.querySelector("#live-transcript");
-    if (live) live.textContent = t(lang(), "hearFail");
+  rec.onerror = (event) => {
+    failed = true;
+    resetMic();
+    if (event?.error === "aborted") return;
+    showVoiceMessage(micMessage(event?.error));
   };
   rec.onend = () => {
-    state.listening = false;
-    sheet.querySelector("#mic")?.classList.remove("live");
+    clearTimeout(rec._timer);
+    resetMic();
+    if (!heard && !failed && sheet.open) showVoiceMessage(t(lang(), "hearFail"));
   };
-  rec.start();
+  try {
+    rec.start();
+  } catch (error) {
+    resetMic();
+    showVoiceMessage(micMessage(error?.name === "NotAllowedError" ? "not-allowed" : ""));
+    return false;
+  }
+  rec._timer = setTimeout(() => { try { rec.stop(); } catch { /* done */ } }, 15000);
   state.listening = true;
-  sheet.querySelector("#mic")?.classList.add("live");
   const mic = sheet.querySelector("#mic");
+  mic?.classList.add("live");
   if (mic) mic.textContent = t(lang(), "listening");
   return true;
+}
+
+// Never let a voice failure be silent.
+async function runTranscript(text) {
+  const reply = sheet.querySelector("#voice-reply");
+  if (reply) reply.textContent = busyWord();
+  const done = markBusy(sheet.querySelector("#voice-go"));
+  try {
+    await handleTranscript(text);
+  } catch (error) {
+    if (error?.notConnected || error?.unauthorized) {
+      sendToConnect(error.message);
+      return;
+    }
+    if (reply) reply.textContent = error?.message || t(lang(), "offline");
+    toast(error?.message || t(lang(), "offline"));
+  } finally {
+    done();
+  }
 }
 
 async function handleTranscript(text) {
@@ -476,10 +617,12 @@ async function handleTranscript(text) {
   state.voiceReply = data.say || "";
   state.voiceOptions = data.needsConfirm ? data.options || [] : [];
   if (data.taskId) state.contextTaskId = data.taskId;
+  const box = sheet.querySelector("#voice-reply");
+  if (box && box.textContent === busyWord()) box.textContent = "";
   say(data.say);
+  if (data.task) upsertTask(data.task);
   fillOptions();
-  await refresh();
-  fillOptions();
+  refresh().then(fillOptions).catch(() => {});
 }
 
 // Last list seen from the sheet, kept on this phone so the list still shows when offline.
@@ -496,6 +639,23 @@ function saveSnapshot(data) {
 
 function readSnapshot() {
   try { return JSON.parse(localStorage.getItem("dr-snapshot") || "null"); } catch { return null; }
+}
+
+function upsertTask(task) {
+  if (!task?.id) return;
+  const next = decorate(task);
+  const at = state.tasks.findIndex((item) => item.id === next.id);
+  if (at >= 0) state.tasks[at] = next;
+  else state.tasks.push(next);
+  if (!sheet.open) renderScreen();
+}
+
+function sendToConnect(message) {
+  closeSheet();
+  state.ready = true;
+  state.view = "setup";
+  renderScreen();
+  toast(message || connectFirstWord());
 }
 
 async function refresh() {
@@ -557,8 +717,8 @@ function watchPlaces() {
     const data = await api("/api/location", {
       method: "POST",
       body: { lat: pos.coords.latitude, lng: pos.coords.longitude },
-    });
-    if (data.fired?.length) await refresh();
+    }).catch(() => ({}));
+    if (data.fired?.length) await refresh().catch(() => {});
   }, () => {}, { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 });
 }
 
@@ -609,6 +769,10 @@ document.addEventListener("click", async (event) => {
   try {
     if (button.dataset.lang) {
       await setLanguage(button.dataset.lang);
+      return;
+    }
+    if (!cloudConfig() && (button.dataset.view || button.id?.startsWith("nav-") || /^(open-type|open-speak|answer-speak|open-ask|open-paste)$/.test(button.id || ""))) {
+      sendToConnect(connectFirstWord());
       return;
     }
     if (button.dataset.view || button.id?.startsWith("nav-")) {
@@ -666,7 +830,11 @@ document.addEventListener("click", async (event) => {
     }
     if (button.id === "voice-go") {
       const text = sheet.querySelector("#voice-fallback")?.value || "";
-      if (text.trim()) await handleTranscript(text.trim());
+      if (!text.trim()) {
+        toast(t(lang(), "needTask"));
+        return;
+      }
+      await runTranscript(text.trim());
       return;
     }
     if (button.dataset.pick) {
@@ -715,10 +883,18 @@ document.addEventListener("click", async (event) => {
         toast(t(lang(), "emptyPaste"));
         return;
       }
-      await api("/api/tasks/bulk", { method: "POST", body: { lines: chosen } });
+      const doneBusy = markBusy(button, busyWord());
+      let made;
+      try {
+        made = await api("/api/tasks/bulk", { method: "POST", body: { lines: chosen } });
+      } finally {
+        doneBusy();
+      }
       closeSheet();
-      await refresh();
-      toast(t(lang(), "saved"));
+      (made?.tasks || []).forEach(upsertTask);
+      renderScreen();
+      toast(t(lang(), "saved") + ": " + ((made?.tasks || []).length || chosen.length));
+      refresh().catch(() => {});
       return;
     }
     if (button.id === "open-place") {
@@ -755,6 +931,7 @@ document.addEventListener("click", async (event) => {
       return;
     }
     if (button.dataset.action === "done" && button.dataset.id) {
+      markBusy(button);
       await api(`/api/tasks/${button.dataset.id}/done`, { method: "POST" });
       if (state.notices[0]) await api(`/api/notices/${state.notices[0].id}/ack`, { method: "POST" }).catch(() => {});
       closeSheet();
@@ -763,6 +940,7 @@ document.addEventListener("click", async (event) => {
       return;
     }
     if (button.dataset.action === "undo" && button.dataset.id) {
+      markBusy(button);
       await api(`/api/tasks/${button.dataset.id}/undo`, { method: "POST" });
       closeSheet();
       await refresh();
@@ -835,8 +1013,10 @@ document.addEventListener("click", async (event) => {
       return;
     }
     if (button.id === "setup-save") {
-      const url = document.querySelector("#setup-url")?.value || "";
-      const key = document.querySelector("#setup-key")?.value || "";
+      let url = (document.querySelector("#setup-url")?.value || "").trim() || builtInBackendUrl();
+      let key = (document.querySelector("#setup-key")?.value || "").trim();
+      const pasted = readConnectHash(key.includes("#") ? key.slice(key.indexOf("#")) : "");
+      if (pasted) ({ url, key } = pasted);
       if (!/^https:\/\//.test(url) && !/^http:\/\/(127\.0\.0\.1|localhost)/.test(url)) {
         toast("Paste the full web app link.");
         return;
@@ -845,12 +1025,20 @@ document.addEventListener("click", async (event) => {
         toast("The sync key is too short.");
         return;
       }
+      const doneBusy = markBusy(button, "Connecting…");
       saveCloud(url, key);
+      try {
+        await refresh();
+      } catch (error) {
+        doneBusy();
+        if (error?.unauthorized) localStorage.removeItem("dr-cloud");
+        toast(error?.unauthorized ? "The sync key is not right. Check it and try again." : (error?.message || t(lang(), "offline")));
+        return;
+      }
+      state.ready = true;
       state.view = "home";
       renderScreen();
-      await refresh();
-      state.ready = true;
-      toast(t(lang(), "saved"));
+      toast("Connected ✓");
       return;
     }
     if (button.id === "reconnect") {
@@ -861,7 +1049,11 @@ document.addEventListener("click", async (event) => {
       return;
     }
   } catch (error) {
-    toast(error.message || t(lang(), "offline"));
+    if (error?.notConnected || error?.unauthorized) {
+      sendToConnect(error.message);
+      return;
+    }
+    toast(error?.message || t(lang(), "offline"));
   }
 });
 
@@ -869,21 +1061,41 @@ document.addEventListener("submit", async (event) => {
   if (event.target.id !== "type-form") return;
   event.preventDefault();
   const text = sheet.querySelector("#task-input")?.value || "";
+  if (!text.trim()) {
+    toast(t(lang(), "needTask"));
+    return;
+  }
+  const button = sheet.querySelector("#add-task");
+  if (button?.disabled) return;
+  const doneBusy = markBusy(button, busyWord());
   try {
     const data = await api("/api/tasks", { method: "POST", body: { text, source: "type" } });
+    if (!data?.task) throw new Error(t(lang(), "offline"));
     closeSheet();
-    await refresh();
-    const when = data.task?.whenLabel;
-    toast(`${t(lang(), "saved")}. ${data.task.title}${when ? `. ${when}` : ""}`, data.task.id);
+    upsertTask(data.task);
+    renderScreen();
+    const when = data.task.whenLabel;
+    toast(t(lang(), "saved") + ". " + data.task.title + (when ? ". " + when : ""), data.task.id);
+    refresh().catch(() => {});
   } catch (error) {
-    toast(error.message || t(lang(), "needTask"));
+    doneBusy();
+    if (error?.notConnected || error?.unauthorized) {
+      sendToConnect(error.message);
+      return;
+    }
+    toast(error?.message || t(lang(), "needTask"));
   }
 });
 
 document.addEventListener("change", async (event) => {
   if (event.target.id !== "morning-time") return;
-  const data = await api("/api/settings", { method: "PUT", body: { morningTime: event.target.value } });
-  applyUser(data.user);
+  try {
+    const data = await api("/api/settings", { method: "PUT", body: { morningTime: normTime(event.target.value) } });
+    applyUser(data.user);
+    toast(t(lang(), "saved"));
+  } catch (error) {
+    toast(error?.message || t(lang(), "offline"));
+  }
 });
 
 function registerWorker() {
@@ -891,8 +1103,49 @@ function registerWorker() {
   return navigator.serviceWorker.register("sw.js").catch(() => null);
 }
 
+// Reads "#connect=<web app link>&key=<sync key>" (from the private connect page).
+function readConnectHash(hash) {
+  const raw = String(hash || "").replace(/^#/, "");
+  if (!raw.includes("connect=")) return null;
+  const q = new URLSearchParams(raw);
+  const url = String(q.get("connect") || "").trim();
+  const key = String(q.get("key") || "").trim();
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url) || key.length < 8) return null;
+  return { url, key };
+}
+
+function takeConnectFromLink() {
+  const found = readConnectHash(location.hash);
+  if (location.hash.includes("connect=")) {
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+  if (!found) return false;
+  saveCloud(found.url, found.key);
+  return true;
+}
+
+// The connect link opened while the app is already open (only the #hash changes).
+window.addEventListener("hashchange", async () => {
+  if (!takeConnectFromLink()) return;
+  try {
+    await refresh();
+    state.ready = true;
+    state.view = "home";
+    renderScreen();
+    toast("Connected ✓");
+  } catch (error) {
+    sendToConnect(error?.message);
+  }
+});
+
+window.addEventListener("unhandledrejection", (event) => {
+  const message = event.reason?.message;
+  if (message) toast(message);
+});
+
 async function boot() {
   registerWorker();
+  const linked = takeConnectFromLink();
   try {
     if (!cloudConfig()) {
       state.ready = true;
@@ -920,13 +1173,15 @@ async function boot() {
       }
     }
     renderScreen();
+    if (linked) toast("Connected ✓");
     setInterval(() => {
       if (sheet.open || state.view === "setup") return;
       refresh().catch(() => {});
     }, 20000);
   } catch (error) {
     state.ready = true;
-    const wrongKey = /unauthorized/i.test(error.message || "");
+    const wrongKey = Boolean(error?.unauthorized) || /unauthorized/i.test(error?.message || "");
+    if (wrongKey) localStorage.removeItem("dr-cloud");
     if (cloudConfig() && !wrongKey) {
       // Offline, or the sheet is briefly unreachable: keep the connection and show the last list.
       const snap = readSnapshot();

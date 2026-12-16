@@ -373,3 +373,9 @@ textarea { min-height: 140px; resize: vertical; }
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto; }
 }
+
+/* Messages shown while a sheet is open (the page toast sits under the dialog). */
+#sheet-toast { position: sticky; bottom: 0; margin-top: 12px; }
+#sheet-toast:empty { display: none; }
+#sheet-toast .toast { position: static; }
+button[disabled], button[aria-busy="true"] { opacity: 0.6; cursor: progress; }
