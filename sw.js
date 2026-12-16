@@ -1,7 +1,7 @@
 // Serves the page offline and shows a lock-screen reminder when Apps Script
 // sends a payload-less Web Push. The words are fetched after the ping.
 
-const CACHE = "daily-reminder-pages-v4";
+const CACHE = "daily-reminder-pages-v5";
 const PRECACHE = [
   "./", "index.html", "styles.css", "app.js", "config.js", "manifest.webmanifest",
   "icon-192.png", "icon-512.png", "icon-maskable-512.png",
@@ -62,7 +62,7 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(event.request).then((response) => {
         const copy = response.clone();
-        caches.open(CACHE).then((cache) => cache.put("./", copy)).catch(() => {});
+        if (response.ok) caches.open(CACHE).then((cache) => cache.put("./", copy)).catch(() => {});
         return response;
       }).catch(() => caches.match("./").then((hit) => hit || caches.match("index.html"))),
     );
@@ -71,7 +71,7 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     fetch(event.request).then((response) => {
       const copy = response.clone();
-      caches.open(CACHE).then((cache) => cache.put(event.request, copy)).catch(() => {});
+      if (response.ok) caches.open(CACHE).then((cache) => cache.put(event.request, copy)).catch(() => {});
       return response;
     }).catch(() => caches.match(event.request).then((hit) => hit || caches.match("./"))),
   );

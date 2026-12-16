@@ -27,5 +27,42 @@
     <dialog id="sheet"></dialog>
     <script src="config.js"></script>
     <script type="module" src="app.js"></script>
+    <script>
+      // If the app code cannot start (for example a file failed to load during an
+      // update), do not stay on "Loading…" forever: show a message and a reload button.
+      (function () {
+        var screen = document.getElementById("screen");
+        var failed = false;
+        function stillLoading() {
+          return screen && /^\s*Loading/.test(screen.textContent || "");
+        }
+        function showProblem() {
+          if (!stillLoading() || document.getElementById("load-problem")) return;
+          var box = document.createElement("div");
+          box.id = "load-problem";
+          box.style.cssText = "margin:16px;padding:18px;background:#fff;border-radius:18px;font:18px system-ui,sans-serif;color:#1c1712";
+          box.innerHTML = '<p style="margin:0 0 12px"><b>The app could not finish loading.</b><br>Please check the internet and tap Reload. Your saved list is safe.</p>' +
+            '<button type="button" id="load-reload" style="font-size:18px;padding:14px 22px;border-radius:14px;border:0;background:#0B5340;color:#fff;font-weight:700">Reload</button>';
+          screen.textContent = "";
+          screen.appendChild(box);
+          document.getElementById("load-reload").onclick = function () {
+            var done = function () { location.replace(location.pathname + "?r=" + Date.now()); };
+            var jobs = [];
+            try {
+              if (window.caches) jobs.push(caches.keys().then(function (keys) { return Promise.all(keys.map(function (k) { return caches.delete(k); })); }));
+              if (navigator.serviceWorker) jobs.push(navigator.serviceWorker.getRegistrations().then(function (regs) { return Promise.all(regs.map(function (r) { return r.update().catch(function () {}); })); }));
+            } catch (e) {}
+            Promise.all(jobs).then(done, done);
+            setTimeout(done, 4000);
+          };
+        }
+        window.addEventListener("error", function (event) {
+          var el = event && event.target;
+          if (el && (el.tagName === "SCRIPT" || el.tagName === "LINK")) { failed = true; setTimeout(showProblem, 300); }
+        }, true);
+        setTimeout(showProblem, 12000);
+        void failed;
+      })();
+    </script>
   </body>
 </html>
