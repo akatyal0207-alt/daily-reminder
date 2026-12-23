@@ -1097,8 +1097,7 @@ function applyLocalSnooze(taskId, body) {
     reminders.push({ kind: "time", dueAt, repeat: null, onlyIfPending: false, locationName: null, status: "scheduled" });
   }
   task.reminders = reminders;
-  task.status = "pending";
-  task.completedAt = "";
+  // The live snooze action changes the time only. Leave done/pending as the sheet has it.
   task.whenLabel = "";
   persistLocalList();
   return before;
@@ -1182,7 +1181,8 @@ async function flushSyncQueue() {
           persistLocalList();
           if (!sheet.open) renderScreen();
         }
-        toast(t(lang(), "saveFailed"));
+        const editRejected = job.action === "edit" && /unknown action/i.test(error?.message || "");
+        toast(editRejected ? t(lang(), "editNeedsUpdate") : t(lang(), "saveFailed"));
       }
     }
   } finally {

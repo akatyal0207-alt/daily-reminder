@@ -1,51 +1,32 @@
 # Daily Reminder Apps Script
 
-The phone app talks to a Google Apps Script web app. This folder is the backend source for that web app.
+These files are the live Version 6 backend, plus two additions: an `edit` action and a morning summary that marks overdue tasks.
 
 The GitHub repo is public. Do not paste the sync key, ntfy topic, VAPID private key, or any other secret into these files.
 
-## What changed in this update
+## Files to paste when redeploying
 
-Redeploy is required for these backend pieces:
-
-- `edit` — change a task's words and time
-- `completedAt` — stored when a task is marked done, used to group Done by day
-- Auto-delete of done tasks 7 days after they were completed (pending tasks and repeating reminders are kept)
-- Morning summary includes overdue tasks from earlier days
-- `restore` — bring back a task after a swipe delete, during the undo window
-
-Existing actions stay the same: `get`, `add`, `addMany`, `done`, `undo`, `snooze`, `delete`, `place`, `settings`, `ack`, `location`, `places`, `convert`, `pushConfig`, `pushSubscribe`, `testPush`, `fire`, and GET `pending`.
-
-## Files to paste
-
-In the Apps Script project bound to the Daily Reminder spreadsheet:
+Paste all four into the existing Apps Script project bound to the Daily Reminder spreadsheet:
 
 1. `Code.gs`
-2. `Es256.gs` (Web Push signing)
-3. `appsscript.json` if the editor shows the manifest
+2. `Logic.gs`
+3. `Es256.gs`
+4. `appsscript.json` (manifest; keep the existing scopes, including `userinfo.email` for the connect page)
 
-Keep the existing Script Properties. Do not run anything that prints or replaces `SYNC_KEY`.
+Do not replace this project with a different sheet layout. Tasks stay on the Tasks, Reminders, Settings, Notices, and PushSubs sheets.
 
-## Script properties (already on the live project)
-
-| Property | Used for |
-| --- | --- |
-| `SYNC_KEY` | Every phone call |
-| `NTFY_TOPIC` | Optional ntfy fallback |
-| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Web Push |
-| `NTFY_FALLBACK` | Set to `off` only after Web Push is confirmed |
+Keep the existing Script Properties: `SYNC_KEY`, `NTFY_TOPIC`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, `WEB_APP_URL`, `SITE_URL`, and `NTFY_FALLBACK`. Do not run `setup()` unless the project has never been set up. `setup()` logs the sync key.
 
 ## After pasting
 
-1. If this is the first time these files are the live backend, run `setup()` once. It creates sheets and does **not** overwrite `SYNC_KEY` if one already exists.
-2. Run `installTriggers()` so the clock still fires reminders, the morning summary, and the 7-day cleanup.
-3. Deploy > Manage deployments > pencil > New version. Keep the same `/exec` URL. Access stays Anyone.
-4. Do not create a second deployment URL unless the phone config is updated too.
+1. Leave the existing `checkReminders` trigger as it is. `installReminderTriggers()` is only needed if that trigger is missing.
+2. Deploy > Manage deployments > pencil > New version. Keep the same public `/exec` URL.
+3. The connect page stays on its own owner-only deployment (`?connect=1`). Do not change that deployment's access.
 
-## If the live project already has a different sheet layout
+## What this update adds
 
-Back up the current script and the spreadsheet first. `setup()` writes tasks into a `ReminderState` sheet as JSON. If the live list lives in other tabs, copy those tasks into `ReminderState` before switching, or add only the new actions (`edit`, `restore`, `completedAt`, purge, overdue morning text) to the current script.
+- `edit` changes a task title and its time or date. Location reminders stay. A repeating time reminder keeps its repeat.
+- The morning summary lists overdue pending tasks first and marks each one `(overdue)`.
+- Marking a task done still sets `completedAt`. The phone uses that for the 7-day cleanup of done tasks. Pending tasks and repeating reminders are not removed by that cleanup.
 
-## Clock
-
-Time zone is America/Vancouver. `tickReminders` should run every 5–15 minutes. `morningSummary` runs around the saved morning time. `purgeOldDone` can run daily; `get` also purges.
+Every earlier action stays: `get`, `add`, `addMany`, `done`, `undo`, `snooze`, `place`, `delete`, `settings`, `ack`, `pending`, `pushConfig`, `pushSubscribe`, `testPush`, `places`, `location`, and `convert`. The one-tap connect page is unchanged.
