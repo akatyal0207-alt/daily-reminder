@@ -4,7 +4,8 @@
 import { formatPlan } from "./lib/format.js";
 import { ANDROID_STEPS, IPHONE_STEPS, speechCode, t } from "./lib/i18n.js";
 import { parseTaskInput } from "./lib/parse.js";
-import { TIME_ZONE, localDayOffset } from "./lib/time.js";
+import { TIME_ZONE, localDayOffset, zonedParts, zonedTimeToUtc } from "./lib/time.js";
+import { localDayKey, snoozeUntil } from "./lib/schedule.js";
 import { interpretVoice } from "./lib/voice.js";
 import { hasDevanagari, romanizeHinglish } from "./lib/hinglish.js";
 import { splitWhatsApp } from "./lib/whatsapp.js";
@@ -23,6 +24,7 @@ const state = {
   voiceOptions: [],
   listening: false,
   deleteId: null,
+  taskQuery: "",
 };
 
 const screen = document.querySelector("#screen");
@@ -73,15 +75,15 @@ function toastHost() {
   return host;
 }
 
-function toast(message, undoId) {
+function toast(message, undoId, undoAction = "undo", holdMs = 9000) {
   message = romanizeHinglish(message);
   const host = toastHost();
   if (host !== toastBox) toastBox.innerHTML = "";
   host.innerHTML = `<div class="toast"><span>${esc(message)}</span>${
-    undoId ? `<button type="button" id="toast-undo" data-action="undo" data-id="${esc(undoId)}">${esc(t(lang(), "undo"))}</button>` : ""
+    undoId ? `<button type="button" id="toast-undo" data-action="${esc(undoAction)}" data-id="${esc(undoId)}">${esc(t(lang(), "undo"))}</button>` : ""
   }</div>`;
   clearTimeout(host._timer);
-  host._timer = setTimeout(() => { host.innerHTML = ""; }, 9000);
+  host._timer = setTimeout(() => { host.innerHTML = ""; }, holdMs);
 }
 
 // A button shows it is working, so a slow Google Sheet never looks like nothing happened.
@@ -245,6 +247,8 @@ async function api(path, { method = "GET", body } = {}) {
     if (verb === "undo") return call("undo", { taskId });
     if (verb === "snooze") return call("snooze", { taskId, ...payload });
     if (verb === "place") return call("place", { taskId, ...payload });
+    if (verb === "edit") return call("edit", { taskId, ...payload });
+    if (verb === "restore") return call("restore", { taskId, ...payload });
   }
   const notice = path.match(/^\/api\/notices\/([^/]+)\/ack$/);
   if (notice) return call("ack", { noticeId: decodeURIComponent(notice[1]) });
@@ -297,19 +301,61 @@ function statusWord(task) {
   return task.status === "done" ? t(lang(), "done") : t(lang(), "pending");
 }
 
+function taskMatchesQuery(task, query) {
+  const words = String(query || "").toLowerCase().trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const hay = romanizeHinglish(task.title || "").toLowerCase();
+  return words.every((word) => hay.includes(word));
+}
+
+function completedStamp(task) {
+  return task.completedAt || task.updatedAt || (task.reminders || []).find((item) => item.dueAt)?.dueAt || "";
+}
+
+function doneDayLabel(task) {
+  const stamp = completedStamp(task);
+  if (!stamp || Number.isNaN(new Date(stamp).getTime())) return t(lang(), "earlier");
+  const offset = localDayOffset(new Date(), new Date(stamp), TIME_ZONE);
+  if (offset === 0) return t(lang(), "today");
+  if (offset === -1) return t(lang(), "yesterday");
+  const p = zonedParts(new Date(stamp), TIME_ZONE);
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${months[p.month - 1]} ${p.day}`;
+}
+
+function groupedDone(list) {
+  const groups = [];
+  const index = new Map();
+  const sorted = [...list].sort((a, b) => String(completedStamp(b)).localeCompare(String(completedStamp(a))));
+  for (const task of sorted) {
+    const key = completedStamp(task) ? localDayKey(new Date(completedStamp(task)), TIME_ZONE) : "earlier";
+    if (!index.has(key)) {
+      const group = { key, label: doneDayLabel(task), tasks: [] };
+      index.set(key, group);
+      groups.push(group);
+    }
+    index.get(key).tasks.push(task);
+  }
+  return groups;
+}
+
 function taskItems(list) {
   if (!list.length) return "";
   return `<ul class="task-list">${list.map((task) => {
     const action = task.status === "done" ? "undo" : "done";
     const label = task.status === "done" ? t(lang(), "undo") : t(lang(), "done");
     const due = (task.reminders || []).find((item) => item.dueAt)?.dueAt || "";
+    const btnClass = task.status === "done" ? "undo-btn" : "check";
     return `<li class="task ${task.status}" data-task-id="${esc(task.id)}" data-due="${esc(due)}" data-status="${esc(task.status)}">
-      <button type="button" class="check" data-action="${action}" data-id="${esc(task.id)}" aria-label="${esc(label)}: ${esc(romanizeHinglish(task.title))}">${esc(label)}</button>
+      <div class="task-swipe">
+      <button type="button" class="${btnClass}" data-action="${action}" data-id="${esc(task.id)}" aria-label="${esc(label)}: ${esc(romanizeHinglish(task.title))}">${esc(label)}</button>
       <button type="button" class="task-open" data-action="open" data-id="${esc(task.id)}">
         <span class="task-title">${esc(romanizeHinglish(task.title))}</span>
         <span class="when">${whenOf(task) ? esc(whenOf(task)) + " · " : ""}${esc(statusWord(task))}</span>
       </button>
       ${shareLink(task)}
+      </div>
+      <div class="swipe-delete" aria-hidden="true">${esc(t(lang(), "deleteShort"))}</div>
     </li>`;
   }).join("")}</ul>`;
 }
@@ -380,11 +426,21 @@ function renderHome() {
 }
 
 function renderTasks() {
-  const pending = state.tasks.filter((task) => task.status !== "done");
-  const done = state.tasks.filter((task) => task.status === "done");
+  const query = state.taskQuery || "";
+  const pending = state.tasks.filter((task) => task.status !== "done" && taskMatchesQuery(task, query));
+  const done = state.tasks.filter((task) => task.status === "done" && taskMatchesQuery(task, query));
+  const doneGroups = groupedDone(done);
+  const doneHtml = done.length
+    ? doneGroups.map((group) => `<h3 class="day-head">${esc(group.label)}</h3>${taskItems(group.tasks)}`).join("")
+    : `<p class="empty">${esc(query ? t(lang(), "noMatch") : t(lang(), "nothingDone"))}</p>`;
   return `<header class="mast"><h1>${esc(t(lang(), "allTasks"))}</h1></header>
-    <section class="panel"><h2>${esc(t(lang(), "pending"))}</h2>${pending.length ? taskItems(pending) : `<p class="empty">${esc(t(lang(), "allCaught"))}</p>`}</section>
-    <section class="panel"><h2>${esc(t(lang(), "doneToday"))}</h2>${done.length ? taskItems(done) : `<p class="empty">${esc(t(lang(), "nothingDone"))}</p>`}</section>`;
+    <section class="panel search-panel">
+      <label class="sr" for="task-search">${esc(t(lang(), "searchTasks"))}</label>
+      <input id="task-search" type="search" value="${esc(query)}" placeholder="${esc(t(lang(), "searchTasks"))}" autocomplete="off">
+      <p class="swipe-hint">${esc(t(lang(), "swipeHint"))}</p>
+    </section>
+    <section class="panel"><h2>${esc(t(lang(), "pending"))}</h2>${pending.length ? taskItems(pending) : `<p class="empty">${esc(query ? t(lang(), "noMatch") : t(lang(), "allCaught"))}</p>`}</section>
+    <section class="panel" id="done-section"><h2>${esc(t(lang(), "doneToday"))}</h2>${doneHtml}</section>`;
 }
 
 function renderSettings() {
@@ -991,7 +1047,221 @@ function upsertTask(task) {
   const at = state.tasks.findIndex((item) => item.id === next.id);
   if (at >= 0) state.tasks[at] = next;
   else state.tasks.push(next);
+  persistLocalList();
   if (!sheet.open) renderScreen();
+}
+
+function persistLocalList() {
+  saveSnapshot({ tasks: state.tasks, notices: state.notices, user: state.user });
+}
+
+function cloneTask(task) {
+  return task ? JSON.parse(JSON.stringify(task)) : null;
+}
+
+const syncQueue = [];
+let syncingQueue = false;
+const swipeUndo = { id: null, task: null, timer: null };
+
+function readQueue() {
+  try { return JSON.parse(localStorage.getItem("dr-queue") || "[]"); } catch { return []; }
+}
+
+function writeQueue() {
+  try { localStorage.setItem("dr-queue", JSON.stringify(syncQueue)); } catch { /* ignore */ }
+}
+
+function applyLocalDone(taskId, done) {
+  const task = state.tasks.find((item) => item.id === taskId);
+  if (!task) return null;
+  const before = cloneTask(task);
+  task.status = done ? "done" : "pending";
+  task.completedAt = done ? new Date().toISOString() : "";
+  task.updatedAt = new Date().toISOString();
+  if (done) state.notices = state.notices.filter((notice) => notice.taskId !== taskId);
+  persistLocalList();
+  return before;
+}
+
+function applyLocalSnooze(taskId, body) {
+  const task = state.tasks.find((item) => item.id === taskId);
+  if (!task) return null;
+  const before = cloneTask(task);
+  const dueAt = snoozeUntil(new Date(), { minutes: body.minutes, tomorrow: Boolean(body.tomorrow) }, TIME_ZONE);
+  const reminders = [...(task.reminders || [])];
+  const timed = reminders.find((item) => item.kind !== "location");
+  if (timed) {
+    timed.dueAt = dueAt;
+    timed.status = "scheduled";
+  } else {
+    reminders.push({ kind: "time", dueAt, repeat: null, onlyIfPending: false, locationName: null, status: "scheduled" });
+  }
+  task.reminders = reminders;
+  // The live snooze action changes the time only. Leave done/pending as the sheet has it.
+  task.whenLabel = "";
+  persistLocalList();
+  return before;
+}
+
+function applyLocalDelete(taskId) {
+  const at = state.tasks.findIndex((item) => item.id === taskId);
+  if (at < 0) return null;
+  const before = cloneTask(state.tasks[at]);
+  state.tasks.splice(at, 1);
+  state.notices = state.notices.filter((notice) => notice.taskId !== taskId);
+  persistLocalList();
+  return before;
+}
+
+function applyLocalEdit(taskId, payload) {
+  const task = state.tasks.find((item) => item.id === taskId);
+  if (!task) return null;
+  const before = cloneTask(task);
+  task.title = payload.title;
+  const reminders = [...(task.reminders || [])];
+  if (payload.clearTime) {
+    task.reminders = reminders.filter((item) => item.kind === "location");
+  } else if (payload.dueAt) {
+    const timed = reminders.find((item) => item.kind !== "location");
+    if (timed) timed.dueAt = payload.dueAt;
+    else reminders.push({ kind: "time", dueAt: payload.dueAt, repeat: null, onlyIfPending: false, locationName: null, status: "scheduled" });
+    task.reminders = reminders;
+  }
+  task.whenLabel = "";
+  persistLocalList();
+  return before;
+}
+
+function restoreTaskLocal(task) {
+  if (!task?.id) return;
+  if (!state.tasks.some((item) => item.id === task.id)) state.tasks.push(decorate(task));
+  persistLocalList();
+}
+
+function enqueueSync(job) {
+  syncQueue.push(job);
+  writeQueue();
+  flushSyncQueue();
+}
+
+function isOfflineError(error) {
+  return /reach your Google Sheet|offline|Failed to fetch|network/i.test(error?.message || "") || error?.name === "AbortError";
+}
+
+async function flushSyncQueue() {
+  if (syncingQueue) return;
+  syncingQueue = true;
+  setSyncing(true);
+  try {
+    while (syncQueue.length) {
+      const job = syncQueue[0];
+      try {
+        const data = await call(job.action, job.payload || {});
+        if (data.task) upsertTask(data.task);
+        syncQueue.shift();
+        writeQueue();
+      } catch (error) {
+        if (error?.notConnected || error?.unauthorized) {
+          sendToConnect(error.message);
+          break;
+        }
+        if (isOfflineError(error) || !navigator.onLine) {
+          toast(t(lang(), "waitingSync"));
+          break;
+        }
+        syncQueue.shift();
+        writeQueue();
+        if (job.before) {
+          if (job.action === "delete") restoreTaskLocal(job.before);
+          else {
+            const at = state.tasks.findIndex((item) => item.id === job.before.id);
+            if (at >= 0) state.tasks[at] = decorate(job.before);
+            else state.tasks.push(decorate(job.before));
+          }
+          persistLocalList();
+          if (!sheet.open) renderScreen();
+        }
+        const editRejected = job.action === "edit" && /unknown action/i.test(error?.message || "");
+        toast(editRejected ? t(lang(), "editNeedsUpdate") : t(lang(), "saveFailed"));
+      }
+    }
+  } finally {
+    syncingQueue = false;
+    setSyncing(syncQueue.length > 0);
+  }
+}
+
+function mergeServerTasks(serverTasks) {
+  const pendingIds = new Set(syncQueue.map((job) => job.payload?.taskId).filter(Boolean));
+  if (swipeUndo.task) pendingIds.add(swipeUndo.task.id);
+  const localById = new Map(state.tasks.map((task) => [task.id, task]));
+  const next = [];
+  for (const raw of serverTasks || []) {
+    const local = localById.get(raw.id);
+    if (pendingIds.has(raw.id) && local) next.push(local);
+    else if (pendingIds.has(raw.id) && !local) continue;
+    else {
+      const task = decorate(raw);
+      if (!task.completedAt && local?.completedAt) task.completedAt = local.completedAt;
+      next.push(task);
+    }
+  }
+  for (const task of state.tasks) {
+    if (pendingIds.has(task.id) && !next.some((item) => item.id === task.id)) next.push(task);
+  }
+  state.tasks = next;
+}
+
+function taskHasRepeat(task) {
+  return (task.reminders || []).some((item) => item && item.repeat);
+}
+
+function purgeOldDoneLocally() {
+  const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const stale = state.tasks.filter((task) => {
+    if (task.status !== "done" || taskHasRepeat(task)) return false;
+    const stamp = task.completedAt;
+    if (!stamp) return false;
+    const at = new Date(stamp).getTime();
+    return !Number.isNaN(at) && at <= cutoff;
+  });
+  for (const task of stale) {
+    applyLocalDelete(task.id);
+    enqueueSync({ action: "delete", payload: { taskId: task.id }, before: task });
+  }
+}
+
+function finishSwipeDelete() {
+  if (!swipeUndo.task) return;
+  const task = swipeUndo.task;
+  swipeUndo.id = null;
+  swipeUndo.task = null;
+  clearTimeout(swipeUndo.timer);
+  enqueueSync({ action: "delete", payload: { taskId: task.id }, before: task });
+}
+
+function startSwipeDelete(taskId) {
+  const task = state.tasks.find((item) => item.id === taskId);
+  if (!task) return;
+  if (swipeUndo.task && swipeUndo.task.id !== taskId) finishSwipeDelete();
+  const before = applyLocalDelete(taskId);
+  swipeUndo.id = taskId;
+  swipeUndo.task = before;
+  closeSheet();
+  renderScreen();
+  toast(t(lang(), "deleted"), taskId, "restore-delete", 6000);
+  clearTimeout(swipeUndo.timer);
+  swipeUndo.timer = setTimeout(() => finishSwipeDelete(), 6000);
+}
+
+function undoSwipeDelete(taskId) {
+  if (!swipeUndo.task || swipeUndo.task.id !== taskId) return;
+  clearTimeout(swipeUndo.timer);
+  restoreTaskLocal(swipeUndo.task);
+  swipeUndo.id = null;
+  swipeUndo.task = null;
+  renderScreen();
+  toast(t(lang(), "kept"));
 }
 
 function sendToConnect(message) {
@@ -1004,12 +1274,13 @@ function sendToConnect(message) {
 
 async function refresh() {
   const data = await api("/api/tasks");
-  saveSnapshot(data);
-  state.tasks = (data.tasks || []).map(decorate);
+  mergeServerTasks(data.tasks || []);
   state.notices = data.notices || [];
   if (data.ntfyUrl) state.ntfyUrl = data.ntfyUrl;
   if (data.user) applyUser(data.user);
-  renderScreen();
+  persistLocalList();
+  purgeOldDoneLocally();
+  if (!sheet.open) renderScreen();
 }
 
 async function setLanguage(next) {
@@ -1069,13 +1340,41 @@ function watchPlaces() {
   }, () => {}, { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 });
 }
 
+function taskTimeFields(task) {
+  const timed = (task.reminders || []).find((item) => item.kind !== "location" && item.dueAt && !Number.isNaN(new Date(item.dueAt).getTime()));
+  if (!timed) return { date: "", time: "" };
+  const p = zonedParts(new Date(timed.dueAt), TIME_ZONE);
+  const pad = (n) => String(n).padStart(2, "0");
+  return { date: `${p.year}-${pad(p.month)}-${pad(p.day)}`, time: `${pad(p.hour)}:${pad(p.minute)}` };
+}
+
+function dueAtFromFields(dateValue, timeValue) {
+  const date = String(dateValue || "").trim();
+  const time = String(timeValue || "").trim();
+  if (!date && !time) return { clearTime: true };
+  const now = zonedParts(new Date(), TIME_ZONE);
+  const [year, month, day] = (date || `${now.year}-${String(now.month).padStart(2, "0")}-${String(now.day).padStart(2, "0")}`).split("-").map(Number);
+  const [hour, minute] = (time || "09:00").split(":").map(Number);
+  if (!year || !month || !day) return { clearTime: true };
+  return { dueAt: zonedTimeToUtc(year, month, day, hour || 0, minute || 0, TIME_ZONE).toISOString() };
+}
+
 function openTask(id) {
   const task = state.tasks.find((item) => item.id === id);
   if (!task) return;
   state.contextTaskId = id;
+  const fields = taskTimeFields(task);
   openSheet(`<h2>${esc(romanizeHinglish(task.title))}</h2>
     <p class="when">${whenOf(task) ? esc(whenOf(task)) + " · " : ""}${esc(statusWord(task))}</p>
     <button type="button" class="btn primary" data-action="${task.status === "done" ? "undo" : "done"}" data-id="${esc(task.id)}">${esc(task.status === "done" ? t(lang(), "undo") : t(lang(), "done"))}</button>
+    <h2 style="margin-top:18px">${esc(t(lang(), "editTask"))}</h2>
+    <label for="edit-title">${esc(t(lang(), "taskWords"))}</label>
+    <textarea id="edit-title">${esc(romanizeHinglish(task.title))}</textarea>
+    <label for="edit-date">${esc(t(lang(), "taskDate"))}</label>
+    <input id="edit-date" type="date" value="${esc(fields.date)}">
+    <label for="edit-time">${esc(t(lang(), "taskTime"))}</label>
+    <input id="edit-time" type="time" value="${esc(fields.time)}">
+    <button type="button" class="btn secondary" id="save-edit" data-id="${esc(task.id)}" style="margin-top:12px">${esc(t(lang(), "saveEdit"))}</button>
     <h2 style="margin-top:18px">${esc(t(lang(), "when"))}</h2>
     <button type="button" class="btn secondary" data-action="snooze" data-minutes="15" data-id="${esc(task.id)}">${esc(t(lang(), "in15"))}</button>
     <button type="button" class="btn secondary" data-action="snooze" data-minutes="60" data-id="${esc(task.id)}" style="margin-top:10px">${esc(t(lang(), "inHour"))}</button>
@@ -1260,6 +1559,21 @@ document.addEventListener("click", async (event) => {
       refresh().catch(() => {});
       return;
     }
+    if (button.id === "save-edit" && button.dataset.id) {
+      const title = cleanForSave(sheet.querySelector("#edit-title")?.value || "");
+      if (!title) {
+        toast(t(lang(), "needTask"));
+        return;
+      }
+      const when = dueAtFromFields(sheet.querySelector("#edit-date")?.value, sheet.querySelector("#edit-time")?.value);
+      const payload = { title, ...when };
+      const before = applyLocalEdit(button.dataset.id, payload);
+      closeSheet();
+      renderScreen();
+      toast(t(lang(), "saved"));
+      enqueueSync({ action: "edit", payload: { taskId: button.dataset.id, ...payload }, before });
+      return;
+    }
     if (button.id === "open-place") {
       openPlace(button.dataset.id);
       return;
@@ -1294,36 +1608,41 @@ document.addEventListener("click", async (event) => {
       return;
     }
     if (button.dataset.action === "done" && button.dataset.id) {
-      markBusy(button);
-      await api(`/api/tasks/${button.dataset.id}/done`, { method: "POST" });
-      if (state.notices[0]) await api(`/api/notices/${state.notices[0].id}/ack`, { method: "POST" }).catch(() => {});
+      const before = applyLocalDone(button.dataset.id, true);
       closeSheet();
-      await refresh();
+      renderScreen();
       toast(t(lang(), "marked"), button.dataset.id);
+      enqueueSync({ action: "done", payload: { taskId: button.dataset.id }, before });
       return;
     }
     if (button.dataset.action === "undo" && button.dataset.id) {
-      markBusy(button);
-      await api(`/api/tasks/${button.dataset.id}/undo`, { method: "POST" });
+      const before = applyLocalDone(button.dataset.id, false);
       closeSheet();
-      await refresh();
+      renderScreen();
       toast(t(lang(), "pending"));
+      enqueueSync({ action: "undo", payload: { taskId: button.dataset.id }, before });
+      return;
+    }
+    if (button.dataset.action === "restore-delete" && button.dataset.id) {
+      undoSwipeDelete(button.dataset.id);
       return;
     }
     if (button.dataset.action === "later" && button.dataset.id) {
-      await api(`/api/tasks/${button.dataset.id}/snooze`, { method: "POST", body: { minutes: state.user.snoozeMinutes || 60 } });
+      const before = applyLocalSnooze(button.dataset.id, { minutes: state.user.snoozeMinutes || 60 });
       closeSheet();
       state.view = "home";
-      await refresh();
+      renderScreen();
       toast(t(lang(), "laterOk"));
+      enqueueSync({ action: "snooze", payload: { taskId: button.dataset.id, minutes: state.user.snoozeMinutes || 60 }, before });
       return;
     }
     if (button.dataset.action === "snooze" && button.dataset.id) {
       const body = button.dataset.tomorrow ? { tomorrow: true } : { minutes: Number(button.dataset.minutes) };
-      await api(`/api/tasks/${button.dataset.id}/snooze`, { method: "POST", body });
+      const before = applyLocalSnooze(button.dataset.id, body);
       closeSheet();
-      await refresh();
+      renderScreen();
       toast(t(lang(), "saved"));
+      enqueueSync({ action: "snooze", payload: { taskId: button.dataset.id, ...body }, before });
       return;
     }
     if (button.dataset.action === "ask-delete") {
@@ -1338,10 +1657,12 @@ document.addEventListener("click", async (event) => {
       return;
     }
     if (button.id === "confirm-delete" && state.deleteId) {
-      await api(`/api/tasks/${state.deleteId}`, { method: "DELETE" });
+      const id = state.deleteId;
       state.deleteId = null;
+      const before = applyLocalDelete(id);
       closeSheet();
-      await refresh();
+      renderScreen();
+      enqueueSync({ action: "delete", payload: { taskId: id }, before });
       return;
     }
     if (button.dataset.time) {
@@ -1447,6 +1768,18 @@ document.addEventListener("submit", async (event) => {
       return;
     }
     toast(error?.message || t(lang(), "needTask"));
+  }
+});
+
+document.addEventListener("input", (event) => {
+  if (event.target.id !== "task-search") return;
+  state.taskQuery = event.target.value || "";
+  const start = event.target.selectionStart;
+  renderScreen();
+  const box = document.querySelector("#task-search");
+  if (box) {
+    box.focus();
+    try { box.setSelectionRange(start, start); } catch { /* ignore */ }
   }
 });
 
@@ -1557,6 +1890,9 @@ async function boot() {
   // Open straight to the home screen with the last saved list. No loading text.
   showCachedHome();
   laterSetup();
+  syncQueue.push(...readQueue());
+  if (syncQueue.length) flushSyncQueue();
+  window.addEventListener("online", () => flushSyncQueue());
   const hadCache = Boolean(readSnapshot());
   setSyncing(true);
   try {
@@ -1564,9 +1900,11 @@ async function boot() {
     saveSnapshot(data);
     const wasHi = String(data.user?.language || "") === "hi";
     applyUser(data.user || {});
-    state.tasks = (data.tasks || []).map(decorate);
+    mergeServerTasks(data.tasks || []);
     state.notices = data.notices || [];
     if (data.ntfyUrl) state.ntfyUrl = data.ntfyUrl;
+    persistLocalList();
+    purgeOldDoneLocally();
     setSyncing(false);
     // Update the list in place, unless the user is in the middle of something.
     if (!sheet.open) renderScreen();
@@ -1593,6 +1931,80 @@ async function boot() {
     }, 20000);
   }
 }
+
+let swipeTrack = null;
+let swipeClickLock = false;
+
+function swipePoint(event) {
+  if (event.touches && event.touches[0]) return { x: event.touches[0].clientX, y: event.touches[0].clientY };
+  if (event.changedTouches && event.changedTouches[0]) return { x: event.changedTouches[0].clientX, y: event.changedTouches[0].clientY };
+  return { x: event.clientX, y: event.clientY };
+}
+
+function beginSwipe(event) {
+  const row = event.target.closest?.(".task");
+  if (!row || event.target.closest(".check, .undo-btn")) return;
+  const point = swipePoint(event);
+  swipeTrack = {
+    id: row.dataset.taskId,
+    x: point.x,
+    y: point.y,
+    dx: 0,
+    row,
+    moved: false,
+  };
+}
+
+function moveSwipe(event) {
+  if (!swipeTrack) return;
+  const point = swipePoint(event);
+  const dx = point.x - swipeTrack.x;
+  const dy = point.y - swipeTrack.y;
+  if (!swipeTrack.moved && Math.abs(dy) > 18 && Math.abs(dy) > Math.abs(dx)) {
+    const face = swipeTrack.row.querySelector(".task-swipe");
+    if (face) face.style.transform = "";
+    swipeTrack.row.classList.remove("swiping");
+    swipeTrack = null;
+    return;
+  }
+  if (dx > 8) return;
+  swipeTrack.dx = Math.min(0, dx);
+  if (Math.abs(dx) > 12) swipeTrack.moved = true;
+  const face = swipeTrack.row.querySelector(".task-swipe");
+  if (face) face.style.transform = `translateX(${Math.max(dx, -120)}px)`;
+  swipeTrack.row.classList.toggle("swiping", dx < -24);
+  if (swipeTrack.moved && event.cancelable) event.preventDefault();
+}
+
+function endSwipe() {
+  if (!swipeTrack) return;
+  const track = swipeTrack;
+  swipeTrack = null;
+  const face = track.row.querySelector(".task-swipe");
+  if (face) face.style.transform = "";
+  track.row.classList.remove("swiping");
+  if (track.moved) {
+    swipeClickLock = true;
+    setTimeout(() => { swipeClickLock = false; }, 350);
+  }
+  if (track.dx <= -72) startSwipeDelete(track.id);
+}
+
+document.addEventListener("pointerdown", beginSwipe);
+document.addEventListener("pointermove", moveSwipe);
+document.addEventListener("pointerup", endSwipe);
+document.addEventListener("pointercancel", endSwipe);
+document.addEventListener("touchstart", beginSwipe, { passive: true });
+document.addEventListener("touchmove", moveSwipe, { passive: false });
+document.addEventListener("touchend", endSwipe);
+document.addEventListener("touchcancel", endSwipe);
+window.addEventListener("pagehide", () => finishSwipeDelete());
+
+document.addEventListener("click", (event) => {
+  if (!swipeClickLock) return;
+  event.preventDefault();
+  event.stopPropagation();
+}, true);
 
 boot();
 

@@ -115,16 +115,42 @@ button { cursor: pointer; }
 .task-list, .plain-list { list-style: none; margin: 12px 0 0; padding: 0; }
 
 .task {
-  display: flex;
-  gap: 10px;
-  align-items: stretch;
+  position: relative;
+  overflow: hidden;
   padding: 8px 0;
   border-top: 1px solid var(--line);
 }
 
+.task-swipe {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+  background: var(--card);
+  position: relative;
+  z-index: 1;
+  transition: transform 0.12s ease;
+}
+
+.task.swiping .task-swipe { transition: none; }
+
+.swipe-delete {
+  position: absolute;
+  right: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 96px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #8a2b2b;
+  color: #fff;
+  font-weight: 800;
+  border-radius: 14px;
+}
+
 .task:first-child { border-top: 0; }
 
-.check, .undo-btn {
+.check {
   min-width: 96px;
   min-height: 64px;
   border-radius: 16px;
@@ -133,6 +159,19 @@ button { cursor: pointer; }
   color: var(--green);
   font-weight: 800;
   padding: 8px;
+}
+
+.undo-btn {
+  min-width: 72px;
+  min-height: 56px;
+  border-radius: 14px;
+  border: 2px solid var(--green);
+  background: #fff;
+  color: var(--green);
+  font-weight: 800;
+  padding: 6px 8px;
+  font-size: 0.95rem;
+  align-self: center;
 }
 
 .task-open {
@@ -178,7 +217,7 @@ button { cursor: pointer; }
 .btn.primary { background: var(--green); color: #fff; }
 .btn.secondary { background: #fff; color: var(--green); border-color: var(--green); }
 .btn.ghost { background: transparent; color: var(--ink); border-color: var(--line); }
-.btn:focus-visible, .check:focus-visible, .lang button:focus-visible, .task-open:focus-visible, .tabbar button:focus-visible {
+.btn:focus-visible, .check:focus-visible, .undo-btn:focus-visible, .lang button:focus-visible, .task-open:focus-visible, .tabbar button:focus-visible {
   outline: 3px solid #0b5340;
   outline-offset: 3px;
 }
@@ -224,6 +263,7 @@ button { cursor: pointer; }
   position: fixed;
   left: 50%;
   bottom: 0;
+  z-index: 4;
   transform: translateX(-50%);
   width: min(480px, 100%);
   display: grid;
@@ -310,7 +350,7 @@ dialog p { margin: 0 0 12px; }
 
 label { display: block; font-weight: 800; margin: 12px 0 8px; }
 
-textarea, input[type="text"], input[type="time"], input[type="search"] {
+textarea, input[type="text"], input[type="time"], input[type="date"], input[type="search"] {
   width: 100%;
   min-height: 64px;
   border: 2px solid #b7a78d;
@@ -403,3 +443,9 @@ body.syncing .sync-dot {
   animation: syncPulse 1.2s ease-in-out infinite;
 }
 @keyframes syncPulse { 0%,100% { opacity: .2; } 50% { opacity: .6; } }
+
+.search-panel { margin-top: 16px; }
+.swipe-hint { margin: 8px 0 0; color: var(--muted); font-size: 0.95rem; }
+.day-head { margin: 16px 0 0; font-size: 1.05rem; color: var(--muted); }
+.day-head:first-of-type { margin-top: 8px; }
+#edit-title { min-height: 96px; }
