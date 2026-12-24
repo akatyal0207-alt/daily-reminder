@@ -384,11 +384,40 @@ function renderNav() {
   }
 }
 
+function noticeStillOpen(notice) {
+  if (!notice) return false;
+  if (!notice.taskId) return true;
+  const task = state.tasks.find((item) => item.id === notice.taskId);
+  return Boolean(task && task.status !== "done");
+}
+
+function openNotice() {
+  return state.notices.find(noticeStillOpen) || null;
+}
+
+function dismissNotice(noticeId) {
+  if (!noticeId) return;
+  state.notices = state.notices.filter((notice) => notice.id !== noticeId);
+  persistLocalList();
+  if (state.view === "answer") state.view = "home";
+  renderScreen();
+  enqueueSync({ action: "ack", payload: { noticeId } });
+}
+
+function dropDoneTaskNotices() {
+  const stale = state.notices.filter((notice) => notice.taskId && !noticeStillOpen(notice));
+  if (!stale.length) return;
+  const staleIds = new Set(stale.map((notice) => notice.id));
+  state.notices = state.notices.filter((notice) => !staleIds.has(notice.id));
+  persistLocalList();
+  stale.forEach((notice) => enqueueSync({ action: "ack", payload: { noticeId: notice.id } }));
+}
+
 function renderHome() {
     const pending = state.tasks.filter(dueToday);
     const later = state.tasks.filter((task) => task.status === "pending" && !dueToday(task));
   const ios = /iPhone|iPad|iPod/i.test(navigator.userAgent);
-  const notice = state.notices[0];
+  const notice = openNotice();
   return `<header class="mast">
       <h1>${esc(t(lang(), "appName"))}</h1>
       <p class="tagline">${esc(t(lang(), "tagline"))}</p>
@@ -407,7 +436,7 @@ function renderHome() {
     ${notice ? `<section class="panel" id="home-notice">
       <p class="count">${esc(t(lang(), "answerLead"))}</p>
       <h2>${esc(romanizeHinglish(notice.body))}</h2>
-      <button type="button" class="btn primary" data-action="done" data-id="${esc(notice.taskId || "")}">${esc(t(lang(), "done"))}</button>
+      <button type="button" class="btn primary" data-action="done" data-id="${esc(notice.taskId || "")}" data-notice="${esc(notice.id)}">${esc(t(lang(), "done"))}</button>
       <button type="button" class="btn secondary" data-action="later" data-id="${esc(notice.taskId || "")}" data-notice="${esc(notice.id)}">${esc(t(lang(), "notYet"))}</button>
     </section>` : ""}
     <section class="panel" id="today">
@@ -1279,6 +1308,7 @@ async function refresh() {
   if (data.ntfyUrl) state.ntfyUrl = data.ntfyUrl;
   if (data.user) applyUser(data.user);
   persistLocalList();
+  dropDoneTaskNotices();
   purgeOldDoneLocally();
   if (!sheet.open) renderScreen();
 }
@@ -1607,6 +1637,14 @@ document.addEventListener("click", async (event) => {
       openTask(button.dataset.id);
       return;
     }
+    if (button.dataset.action === "done" && !button.dataset.id && button.dataset.notice) {
+      dismissNotice(button.dataset.notice);
+      return;
+    }
+    if (button.dataset.action === "later" && !button.dataset.id && button.dataset.notice) {
+      dismissNotice(button.dataset.notice);
+      return;
+    }
     if (button.dataset.action === "done" && button.dataset.id) {
       const before = applyLocalDone(button.dataset.id, true);
       closeSheet();
@@ -1629,6 +1667,8 @@ document.addEventListener("click", async (event) => {
     }
     if (button.dataset.action === "later" && button.dataset.id) {
       const before = applyLocalSnooze(button.dataset.id, { minutes: state.user.snoozeMinutes || 60 });
+      state.notices = state.notices.filter((notice) => notice.taskId !== button.dataset.id);
+      persistLocalList();
       closeSheet();
       state.view = "home";
       renderScreen();
@@ -1691,6 +1731,7 @@ document.addEventListener("click", async (event) => {
     if (button.id === "test-reminder") {
       const data = await api("/api/push/test", { method: "POST" });
       state.notices = data.notices || [];
+      dropDoneTaskNotices();
       state.view = "answer";
       if (state.notices[0]?.taskId) state.contextTaskId = state.notices[0].taskId;
       renderScreen();
@@ -1850,6 +1891,7 @@ function showCachedHome() {
     applyUser(snap.user || {});
     state.tasks = (snap.tasks || []).map(decorate);
     state.notices = snap.notices || [];
+    dropDoneTaskNotices();
   } else {
     applyUser({});
   }
@@ -1904,6 +1946,7 @@ async function boot() {
     state.notices = data.notices || [];
     if (data.ntfyUrl) state.ntfyUrl = data.ntfyUrl;
     persistLocalList();
+    dropDoneTaskNotices();
     purgeOldDoneLocally();
     setSyncing(false);
     // Update the list in place, unless the user is in the middle of something.
