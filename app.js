@@ -1367,6 +1367,7 @@ function openTask(id) {
   openSheet(`<h2>${esc(romanizeHinglish(task.title))}</h2>
     <p class="when">${whenOf(task) ? esc(whenOf(task)) + " · " : ""}${esc(statusWord(task))}</p>
     <button type="button" class="btn primary" data-action="${task.status === "done" ? "undo" : "done"}" data-id="${esc(task.id)}">${esc(task.status === "done" ? t(lang(), "undo") : t(lang(), "done"))}</button>
+    <button type="button" class="btn ghost" data-action="ask-delete" data-id="${esc(task.id)}" style="margin-top:10px">${esc(t(lang(), "delete"))}</button>
     <h2 style="margin-top:18px">${esc(t(lang(), "editTask"))}</h2>
     <label for="edit-title">${esc(t(lang(), "taskWords"))}</label>
     <textarea id="edit-title">${esc(romanizeHinglish(task.title))}</textarea>
@@ -1381,7 +1382,6 @@ function openTask(id) {
     <button type="button" class="btn secondary" data-action="snooze" data-tomorrow="1" data-id="${esc(task.id)}" style="margin-top:10px">${esc(t(lang(), "tomorrowBtn"))}</button>
     <button type="button" class="btn secondary" id="open-place" data-id="${esc(task.id)}" style="margin-top:10px">${esc(t(lang(), "place"))}</button>
     <p class="note" id="place-honesty">${esc(t(lang(), "placeHelp"))}</p>
-    <button type="button" class="btn ghost" data-action="ask-delete" data-id="${esc(task.id)}" style="margin-top:16px">${esc(t(lang(), "delete"))}</button>
     <button type="button" class="btn ghost" id="sheet-close" style="margin-top:10px">${esc(t(lang(), "close"))}</button>`);
 }
 
@@ -1944,6 +1944,12 @@ function swipePoint(event) {
 function beginSwipe(event) {
   const row = event.target.closest?.(".task");
   if (!row || event.target.closest(".check, .undo-btn")) return;
+  // Touch fires both pointer and touch events. Keep the first start so the
+  // second one does not reset a swipe that is already underway.
+  if (swipeTrack && swipeTrack.row === row) {
+    if (event.type === "touchstart") swipeTrack.touch = true;
+    return;
+  }
   const point = swipePoint(event);
   swipeTrack = {
     id: row.dataset.taskId,
@@ -1952,6 +1958,7 @@ function beginSwipe(event) {
     dx: 0,
     row,
     moved: false,
+    touch: event.type === "touchstart" || event.pointerType === "touch",
   };
 }
 
@@ -1976,8 +1983,10 @@ function moveSwipe(event) {
   if (swipeTrack.moved && event.cancelable) event.preventDefault();
 }
 
-function endSwipe() {
+function endSwipe(event) {
   if (!swipeTrack) return;
+  // A touch swipe can cancel the pointer stream. Finish on touchend instead.
+  if (event?.type === "pointercancel" && swipeTrack.touch) return;
   const track = swipeTrack;
   swipeTrack = null;
   const face = track.row.querySelector(".task-swipe");
@@ -2002,6 +2011,8 @@ window.addEventListener("pagehide", () => finishSwipeDelete());
 
 document.addEventListener("click", (event) => {
   if (!swipeClickLock) return;
+  // The Undo on the delete toast must still work right after a swipe.
+  if (event.target.closest?.("#toast-undo, [data-action='restore-delete']")) return;
   event.preventDefault();
   event.stopPropagation();
 }, true);
