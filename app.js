@@ -395,8 +395,66 @@ function openNotice() {
   return state.notices.find(noticeStillOpen) || null;
 }
 
+const DISMISSED_NOTICES_KEY = "dr-dismissed-notices";
+
+function readDismissedNotices() {
+  try {
+    const list = JSON.parse(localStorage.getItem(DISMISSED_NOTICES_KEY) || "[]");
+    return new Set(Array.isArray(list) ? list.filter(Boolean) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function writeDismissedNotices(ids) {
+  try { localStorage.setItem(DISMISSED_NOTICES_KEY, JSON.stringify([...ids].slice(-80))); } catch { /* ignore */ }
+}
+
+function rememberDismissedNotices(ids) {
+  const set = readDismissedNotices();
+  ids.forEach((id) => { if (id) set.add(id); });
+  writeDismissedNotices(set);
+}
+
+function queuedAckIds() {
+  const jobs = syncQueue.length ? syncQueue : readQueue();
+  return new Set(jobs.filter((job) => job.action === "ack").map((job) => job.payload?.noticeId).filter(Boolean));
+}
+
+function noticeStamp(notice, index) {
+  const stamp = Date.parse(notice?.createdAt || "");
+  return Number.isNaN(stamp) ? index : stamp;
+}
+
+// Server lists can arrive again before an ack finishes. Keep a dismissed
+// notice hidden, and keep only the newest morning summary.
+function applyServerNotices(notices) {
+  const incoming = Array.isArray(notices) ? notices : [];
+  const dismissed = readDismissedNotices();
+  const serverIds = new Set(incoming.map((notice) => notice?.id).filter(Boolean));
+  for (const id of [...dismissed]) {
+    if (!serverIds.has(id)) dismissed.delete(id);
+  }
+  writeDismissedNotices(dismissed);
+  const acking = queuedAckIds();
+  let kept = incoming.filter((notice) => notice?.id && !dismissed.has(notice.id) && !acking.has(notice.id));
+  const taskless = kept
+    .map((notice, index) => ({ notice, index }))
+    .filter((row) => !row.notice.taskId)
+    .sort((a, b) => noticeStamp(b.notice, b.index) - noticeStamp(a.notice, a.index));
+  if (taskless.length > 1) {
+    const newestId = taskless[0].notice.id;
+    const older = taskless.slice(1).map((row) => row.notice);
+    kept = kept.filter((notice) => notice.taskId || notice.id === newestId);
+    rememberDismissedNotices(older.map((notice) => notice.id));
+    older.forEach((notice) => enqueueSync({ action: "ack", payload: { noticeId: notice.id } }));
+  }
+  state.notices = kept;
+}
+
 function dismissNotice(noticeId) {
   if (!noticeId) return;
+  rememberDismissedNotices([noticeId]);
   state.notices = state.notices.filter((notice) => notice.id !== noticeId);
   persistLocalList();
   if (state.view === "answer") state.view = "home";
@@ -408,6 +466,7 @@ function dropDoneTaskNotices() {
   const stale = state.notices.filter((notice) => notice.taskId && !noticeStillOpen(notice));
   if (!stale.length) return;
   const staleIds = new Set(stale.map((notice) => notice.id));
+  rememberDismissedNotices([...staleIds]);
   state.notices = state.notices.filter((notice) => !staleIds.has(notice.id));
   persistLocalList();
   stale.forEach((notice) => enqueueSync({ action: "ack", payload: { noticeId: notice.id } }));
@@ -1304,7 +1363,7 @@ function sendToConnect(message) {
 async function refresh() {
   const data = await api("/api/tasks");
   mergeServerTasks(data.tasks || []);
-  state.notices = data.notices || [];
+  applyServerNotices(data.notices || []);
   if (data.ntfyUrl) state.ntfyUrl = data.ntfyUrl;
   if (data.user) applyUser(data.user);
   persistLocalList();
@@ -1730,7 +1789,7 @@ document.addEventListener("click", async (event) => {
     }
     if (button.id === "test-reminder") {
       const data = await api("/api/push/test", { method: "POST" });
-      state.notices = data.notices || [];
+      applyServerNotices(data.notices || []);
       dropDoneTaskNotices();
       state.view = "answer";
       if (state.notices[0]?.taskId) state.contextTaskId = state.notices[0].taskId;
@@ -1890,7 +1949,7 @@ function showCachedHome() {
   if (snap) {
     applyUser(snap.user || {});
     state.tasks = (snap.tasks || []).map(decorate);
-    state.notices = snap.notices || [];
+    applyServerNotices(snap.notices || []);
     dropDoneTaskNotices();
   } else {
     applyUser({});
@@ -1930,9 +1989,9 @@ async function boot() {
     return;
   }
   // Open straight to the home screen with the last saved list. No loading text.
+  syncQueue.push(...readQueue());
   showCachedHome();
   laterSetup();
-  syncQueue.push(...readQueue());
   if (syncQueue.length) flushSyncQueue();
   window.addEventListener("online", () => flushSyncQueue());
   const hadCache = Boolean(readSnapshot());
@@ -1943,7 +2002,7 @@ async function boot() {
     const wasHi = String(data.user?.language || "") === "hi";
     applyUser(data.user || {});
     mergeServerTasks(data.tasks || []);
-    state.notices = data.notices || [];
+    applyServerNotices(data.notices || []);
     if (data.ntfyUrl) state.ntfyUrl = data.ntfyUrl;
     persistLocalList();
     dropDoneTaskNotices();
